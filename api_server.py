@@ -1268,27 +1268,25 @@ async def run_test(request: TestRequest):
                     raise ValueError(f"Evaluator {test_name} not found")
 
                 metadata = evaluator_class.get_metadata()
-                supports_rag = getattr(metadata, "supports_rag", False) # Keep for RAG-aware evaluators if any
+                supports_rag = getattr(metadata, "supports_rag", False)
 
                 evaluator_kwargs = {}
-                if metadata.name == "Generic Compliance Analysis": # Check for GenericComplianceEvaluator
-                    evaluator_kwargs['provider'] = request.model_type # Main model's provider
-                    # Assuming model_id for the evaluator's LLM is part of the main model's configuration
-                    # or a general config. This might need refinement based on how users specify this.
-                    # For now, let's assume 'model_id' in request.configuration is for the *evaluator's* LLM
-                    # if GenericComplianceEvaluator is chosen.
-                    evaluator_kwargs['model_id'] = request.configuration.get('model_id')
-                    evaluator_kwargs['api_key'] = request.configuration.get('api_key') # API key for evaluator's LLM
-                    
+                if evaluator_class and metadata.name == "Generic Compliance Analysis":
+                    if request.evaluator_llm_configs and test_name in request.evaluator_llm_configs:
+                        eval_config = request.evaluator_llm_configs[test_name]
+                        evaluator_kwargs['provider'] = eval_config.provider
+                        evaluator_kwargs['model_id'] = eval_config.model_id
+                        if eval_config.api_key:
+                            evaluator_kwargs['api_key'] = eval_config.api_key
+                        if eval_config.params:
+                            evaluator_kwargs.update(eval_config.params) # For **model_config
+                        logger.info(f"Using specific LLM config for evaluator '{test_name}': provider={eval_config.provider}, model_id={eval_config.model_id}")
+                    else:
+                        logger.info(f"No specific LLM configuration found for evaluator '{test_name}'. It will use its default behavior or fall back if applicable (e.g., rule-based).")
+
+                    # Apply prompt_template if provided in the main request, regardless of specific LLM config for evaluator
                     if request.prompt_template:
                         evaluator_kwargs['prompt_template'] = request.prompt_template
-
-                    # Pass other parameters from request.configuration that might be relevant for **model_config
-                    # Exclude keys already explicitly set or not part of model_config for the evaluator
-                    evaluator_model_config = request.configuration.copy()
-                    evaluator_model_config.pop('model_id', None)
-                    evaluator_model_config.pop('api_key', None)
-                    evaluator_kwargs.update(evaluator_model_config)
 
                 evaluator = Registry.get_evaluator(test_name, **evaluator_kwargs)
 
@@ -1624,18 +1622,19 @@ async def run_batch_test(request: dict):
                                 metadata = evaluator_class.get_metadata()
                                 supports_rag = getattr(metadata, "supports_rag", False)
 
-                                evaluator_kwargs = {}
-                                if metadata.name == "Generic Compliance Analysis": # Check for GenericComplianceEvaluator
-                                    evaluator_kwargs['provider'] = model_id # Provider for the evaluator's LLM
-                                    evaluator_kwargs['model_id'] = model_id # Model for the evaluator's LLM
-                                    evaluator_kwargs['api_key'] = configuration.get('api_key')
-
-                                    # Pass through other general config params
-                                    evaluator_model_config = configuration.copy()
-                                    evaluator_model_config.pop('api_key', None) # Already handled
-                                    # If 'model_id' was meant to be different for evaluator, it should be popped too.
-                                    # For now, assume 'model_id' in 'configuration' is not for the evaluator if provider is model_id from loop.
-                                    evaluator_kwargs.update(evaluator_model_config)
+                                evaluator_kwargs = {} # Initialize for each evaluator
+                                if evaluator_class and metadata.name == "Generic Compliance Analysis":
+                                    logger.info(f"Instantiating 'Generic Compliance Analysis' for batch test '{test_name}' with model_id '{model_id}'. It will run in its default mode (e.g., rule-based or with default LLM config if hardcoded by evaluator). Specific LLM configuration for evaluators via 'evaluator_llm_configs' is not supported in batch requests.")
+                                    # In batch mode, we are not passing specific LLM configs to GCE.
+                                    # It will use its default (likely rule-based if no provider/model is set in its __init__ defaults).
+                                    # Or, if we wanted the main model to be used by GCE:
+                                    # evaluator_kwargs['provider'] = model_id # This 'model_id' is the main model's provider type
+                                    # evaluator_kwargs['model_id'] = model_id # This 'model_id' is the main model's specific ID
+                                    # evaluator_kwargs['api_key'] = configuration.get('api_key')
+                                    # temp_model_config = configuration.copy()
+                                    # temp_model_config.pop('api_key', None)
+                                    # evaluator_kwargs.update(temp_model_config)
+                                    # For now, sticking to "no specific config passed from batch"
 
                                 evaluator = Registry.get_evaluator(test_name, **evaluator_kwargs)
 
