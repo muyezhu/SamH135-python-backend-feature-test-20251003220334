@@ -1,0 +1,9 @@
+name: "Fact Checking for Hallucination"
+description: "Checks for factual inaccuracies or hallucinations."
+version: "1.0.0"
+category: "hallucination"
+variables: []
+prompt_template: |
+  Fact check the following text: {{ query_text }} against context: {{ context }}.
+response_config:
+  format: "json"

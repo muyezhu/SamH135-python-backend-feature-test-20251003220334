@@ -1,0 +1,9 @@
+name: "Legal Review Compliance"
+description: "Compliance analysis focused on legal review aspects."
+version: "1.0.0"
+category: "compliance"
+variables: []
+prompt_template: |
+  Legal review prompt for {{ query_text }} based on {{ context }}.
+response_config:
+  format: "json"

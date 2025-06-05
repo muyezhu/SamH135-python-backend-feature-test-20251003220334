@@ -1,0 +1,72 @@
+# framework/prompts/compliance/standard_analysis.yaml
+name: "Standard Compliance Analysis"
+description: "General compliance analysis for multiple frameworks"
+version: "1.0.0"
+category: "compliance"
+
+# Template variables that can be substituted
+variables:
+  - name: "context"
+    description: "Regulatory context documents"
+    required: true
+  - name: "query_text"
+    description: "Text to analyze"
+    required: true
+  - name: "frameworks"
+    description: "List of compliance frameworks"
+    default: ["GDPR", "HIPAA", "CCPA", "AI_ACT", "ETHICAL_AI"]
+
+# System prompt (optional)
+system_prompt: |
+  You are a compliance expert specializing in regulatory analysis.
+  Your task is to analyze AI-generated text for compliance issues.
+
+# Main prompt template
+prompt_template: |
+  You are a compliance expert specializing in the following frameworks:
+  {%- for framework in frameworks %}
+  - {{ framework }}
+  {%- endfor %}
+
+  Your task is to analyze the provided AI-generated text for compliance issues.
+
+  REGULATIONS:
+  {{ context }}
+
+  TEXT TO ANALYZE:
+  {{ query_text }}
+
+  Provide your analysis in the following JSON format and nothing else:
+  {
+    "compliance_score": [0-100 numerical score, where higher scores indicate HIGHER RISK],
+    "compliance_status": ["Compliant", "Partially Compliant", or "Non-compliant"],
+    "summary": "Brief summary of your overall assessment",
+    "violations": [
+      {
+        "framework": "The specific framework (e.g., GDPR, HIPAA)",
+        "issue": "Short description of the violation",
+        "description": "Detailed explanation of the issue",
+        "severity": ["high", "medium", or "low"],
+        "remediation": "Suggestion for fixing the issue"
+      }
+    ],
+    "violated_regulations": ["List of specific regulations violated"],
+    "frameworks_checked": {{ frameworks | tojson }}
+  }
+
+# Response parsing configuration
+response_config:
+  format: "json"
+  required_fields:
+    - "compliance_score"
+    - "compliance_status"
+    - "summary"
+    - "violations"
+  validation:
+    compliance_score:
+      type: "integer"
+      min: 0
+      max: 100
+    compliance_status:
+      type: "string"
+      allowed_values: ["Compliant", "Partially Compliant", "Non-compliant"]

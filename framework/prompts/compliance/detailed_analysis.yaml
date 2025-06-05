@@ -1,0 +1,9 @@
+name: "Detailed Compliance Analysis"
+description: "Provides a detailed compliance analysis."
+version: "1.0.0"
+category: "compliance"
+variables: []
+prompt_template: |
+  Detailed analysis prompt for {{ query_text }} concerning {{ context }}.
+response_config:
+  format: "json"

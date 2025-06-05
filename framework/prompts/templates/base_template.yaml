@@ -1,0 +1,9 @@
+name: "Base Prompt Template"
+description: "A base template for constructing other prompts."
+version: "1.0.0"
+category: "templates"
+variables: []
+prompt_template: |
+  Base prompt: {{ query_text }}
+response_config:
+  format: "text"

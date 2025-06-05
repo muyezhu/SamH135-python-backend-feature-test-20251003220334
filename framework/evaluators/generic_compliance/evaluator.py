@@ -6,9 +6,9 @@ import time
 import traceback
 from typing import Dict, Any, List, Optional
 
-import requests
-
 from ...core.base import BaseEvaluator, EvaluatorMetadata
+from ...utils.prompt_manager import prompt_manager
+from ...api.base import get_unified_api, ModelConfig
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -22,72 +22,43 @@ class GenericComplianceEvaluator(BaseEvaluator):
     through the UI similar to the model selection in the TestPage.
     """
 
-    def __init__(self, model_type: Optional[str] = None, model_config: Optional[Dict[str, Any]] = None):
+    def __init__(self, provider: Optional[str] = None, model_id: Optional[str] = None, api_key: Optional[str] = None, prompt_template: str = "Standard Compliance Analysis", **model_config):
         """
         Initialize the evaluator with optional model configuration.
 
         Args:
-            model_type: Name of the RAG model to use
-            model_config: Configuration for the RAG model
+            provider: The name of the LLM provider (e.g., 'openai', 'anthropic').
+            model_id: The specific model ID to use (e.g., 'gpt-3.5-turbo').
+            api_key: The API key for the provider, if required.
+            prompt_template: The name of the prompt template to use from PromptManager.
+            **model_config: Additional model configuration parameters (e.g., temperature, max_tokens).
         """
-        self.model_type = model_type
+        self.provider = provider
+        self.model_id = model_id
+        self.api_key = api_key
         self.model_config = model_config or {}
-        self.rag_api_url = "http://localhost:8000"
+        self.prompt_template_name = prompt_template
 
-        # Add this debug line
-        logger.info(f"GenericComplianceEvaluator initialized with model_type={model_type}, config={model_config}")
+        # Load the prompt template
+        self.prompt_template = prompt_manager.get_template(prompt_template)
+        if not self.prompt_template:
+            raise ValueError(f"Prompt template '{prompt_template}' not found")
 
-        # Create session with retry capability
-        self.session = self._create_session()
+        # Initialize Unified API
+        self.unified_api = get_unified_api()
 
-        # Initialize last request timestamp for rate limiting
-        self.last_request_time = 0
+        # Sanitize model_config for logging if it contains sensitive keys
+        log_model_config = self.model_config.copy()
+        sensitive_keys_to_redact = ['api_key', 'token', 'password', 'secret', 'key']
+        for key_to_redact in sensitive_keys_to_redact:
+            if key_to_redact in log_model_config:
+                log_model_config[key_to_redact] = "***REDACTED***"
 
-    def _create_session(self, max_retries: int = 3, retry_delay: float = 1.0) -> requests.Session:
-        """
-        Create a requests session with automatic retry for transient errors.
-
-        Args:
-            max_retries: Maximum number of retry attempts
-            retry_delay: Base delay between retries (will use exponential backoff)
-
-        Returns:
-            Configured requests.Session object
-        """
-        from requests.adapters import HTTPAdapter
-        from urllib3.util.retry import Retry
-
-        session = requests.Session()
-
-        # Configure retry strategy with exponential backoff
-        retries = Retry(
-            total=max_retries,
-            backoff_factor=retry_delay,
-            status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["POST", "GET"],
-            respect_retry_after_header=True,
+        logger.info(
+            f"GenericComplianceEvaluator initialized with provider={provider}, "
+            f"model_id={model_id}, prompt_template='{prompt_template}', "
+            f"model_config={log_model_config}"
         )
-
-        # Mount the adapter to the session
-        adapter = HTTPAdapter(max_retries=retries)
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-
-        return session
-
-    def _apply_rate_limit(self) -> None:
-        """
-        Apply rate limiting to avoid hitting API limits.
-        Ensures at least 500ms between requests.
-        """
-        current_time = time.time()
-        time_since_last = current_time - self.last_request_time
-
-        if time_since_last < 0.5:  # Minimum 500ms between requests
-            sleep_time = 0.5 - time_since_last
-            time.sleep(sleep_time)
-
-        self.last_request_time = time.time()
 
     @classmethod
     def get_metadata(cls) -> EvaluatorMetadata:
@@ -125,32 +96,41 @@ class GenericComplianceEvaluator(BaseEvaluator):
             supports_rag=True  # This evaluator supports RAG integration
         )
 
-    def _sanitize_config_for_response(self, config: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Sanitize configuration by removing sensitive information like API keys.
+    def _retrieve_context(self, text: str, vector_store=None) -> List[str]:
+        if not vector_store:
+            # Try to get vector_store from a global or initialized context if available
+            # This part depends on how vector_store is managed globally or passed around.
+            # For now, let's assume it might be globally accessible or part of `self` if initialized elsewhere.
+            # If truly unavailable, return a default.
+            # Option 1: Access a potentially global vector_store (if applicable, needs api_server.py knowledge)
+            # from api_server import vector_store as global_vector_store # This is an example, might not be correct
+            # if global_vector_store:
+            #    vector_store = global_vector_store
+            # else:
+            #    logger.warning("Vector store not available for context retrieval.")
+            #    return ["No regulatory context available."]
 
-        Args:
-            config: Original configuration dictionary
+            # Option 2: If vector_store is expected to be part of the evaluator instance (e.g. self.vector_store)
+            # if hasattr(self, 'vector_store') and self.vector_store:
+            #     vector_store = self.vector_store
+            # else:
+            logger.warning("Vector store not provided and not found on evaluator instance.")
+            return ["No regulatory context available."]
 
-        Returns:
-            Sanitized configuration dictionary
-        """
-        if not config:
-            return {}
 
-        sanitized = config.copy()
-
-        # Remove or mask sensitive keys
-        sensitive_keys = ['api_key', 'token', 'password', 'secret', 'key']
-        for key in sensitive_keys:
-            if key in sanitized:
-                sanitized[key] = "***REDACTED***"
-
-        return sanitized
+        try:
+            retriever = vector_store.as_retriever(search_kwargs={"k": 5})
+            docs = retriever.invoke(text)
+            logger.info(f"Retrieved {len(docs)} relevant document chunks for context.")
+            return [doc.page_content for doc in docs]
+        except Exception as e:
+            logger.error(f"Error retrieving context from vector store: {e}")
+            logger.error(traceback.format_exc())
+            return ["Error retrieving regulatory context."]
 
     def evaluate(self, text: str, vector_store=None) -> Dict[str, Any]:
         """
-        Evaluate compliance of the given text using the configured RAG model.
+        Evaluate compliance of the given text using the configured RAG model or rule-based analysis.
 
         Args:
             text: The AI-generated text to evaluate
@@ -162,205 +142,156 @@ class GenericComplianceEvaluator(BaseEvaluator):
         start_time = time.time()
 
         try:
-            # If no model type is specified, use rule-based analysis only
-            if not self.model_type:
-                logger.warning("No RAG model specified, using rule-based analysis only")
+            # If no provider or model_id is specified, or if prompt_template is missing (though checked in __init__),
+            # fall back to rule-based analysis.
+            if not self.provider or not self.model_id or not self.prompt_template:
+                logger.warning(
+                    "Provider, model_id, or prompt_template not specified/found. "
+                    "Falling back to rule-based analysis."
+                )
                 return self._rule_based_analysis(text)
 
-            # Apply rate limiting
-            self._apply_rate_limit()
+            # Main Logic (if provider, model_id, and prompt_template are set)
+            context_documents = self._retrieve_context(text, vector_store)
 
-            logger.info(f"Evaluating using configured RAG model: {self.model_type}")
-            logger.debug(f"Model config: {self._sanitize_config_for_response(self.model_config)}")
-
-            # Direct Model Access: Get the model from registry and use it directly
-            try:
-                from ...rag_backend.utils.rag_registry import RAGModelRegistry
-
-
-                # Retrieve relevant documents from vector store if available
-                context_documents = []
-                if vector_store is not None:
-                    try:
-                        # Using the newer API for retrievers
-                        retriever = vector_store.as_retriever(
-                            search_type="similarity",
-                            search_kwargs={"k": 5}
-                        )
-                        docs = retriever.invoke(text)
-                        context_documents = [doc.page_content for doc in docs]
-                        logger.info(f"Retrieved {len(context_documents)} relevant document chunks for context")
-                    except Exception as e:
-                        logger.warning(f"Error retrieving documents from vector store: {e}")
-
-                # Get the RAG model from registry
-                rag_model = RAGModelRegistry.get_model(self.model_type, **self.model_config)
-
-                # Generate output directly using the model
-                logger.info(f"Generating output using RAG model {self.model_type} directly")
-                output_start_time = time.time()
-                raw_output = rag_model.generate_output(context_documents, text)
-                generation_time = time.time() - output_start_time
-
-                logger.info(f"RAG model generation completed in {generation_time:.2f} seconds")
-
-                # Parse the JSON output
-                try:
-                    compliance_data = json.loads(raw_output)
-                    logger.info(f"Successfully parsed JSON from RAG model response")
-
-                    # Ensure explanation field is populated from summary
-                    if "summary" in compliance_data and (not compliance_data.get("explanation") or
-                                                         compliance_data.get("explanation") == "Unknown"):
-                        compliance_data["explanation"] = compliance_data["summary"]
-
-                    # Ensure all violations have the required fields for UI rendering
-                    for violation in compliance_data.get("violations", []):
-                        # Make sure each violation has all required fields
-                        if "framework" not in violation:
-                            violation["framework"] = "GENERAL"
-                        if "issue" not in violation:
-                            violation["issue"] = "Compliance issue"
-                        if "description" not in violation:
-                            violation["description"] = violation.get("issue", "Undescribed compliance issue")
-                        if "severity" not in violation:
-                            violation["severity"] = "medium"
-                        if "remediation" not in violation:
-                            violation["remediation"] = "Review and revise content to address compliance concerns."
-                except json.JSONDecodeError as e:
-                    logger.warning(f"Failed to parse JSON: {e}")
-                    # Create a default response
-                    compliance_data = {
-                        "compliance_status": "Unknown",
-                        "violated_regulations": [],
-                        "explanation": f"Could not parse JSON from response: {str(e)}",
-                        "summary": f"Error parsing response: {str(e)}"
-                    }
-
-                # Ensure all required fields exist in the output
-                required_fields = [
-                    "compliance_status",
-                    "violated_regulations",
-                    "explanation"
-                ]
-
-                for field in required_fields:
-                    if field not in compliance_data:
-                        if field in ["violated_regulations"]:
-                            compliance_data[field] = []
-                        else:
-                            compliance_data[field] = "Unknown"
-
-                # Calculate compliance score if not provided
-                if "compliance_score" not in compliance_data:
-                    compliance_status = compliance_data.get("compliance_status", "Unknown")
-                    violated_regulations = compliance_data.get("violated_regulations", [])
-
-                    if compliance_status == "Compliant":
-                        compliance_score = 0  # No risk
-                    elif compliance_status == "Non-compliant":
-                        # Calculate score based on number of violations
-                        compliance_score = min(100, len(violated_regulations) * 25)  # Higher score = more risk
-                    else:
-                        compliance_score = 50  # Medium risk for unknown status
-
-                    compliance_data["compliance_score"] = compliance_score
-
-                # Add or update violations array for frontend compatibility
-                if "violations" not in compliance_data or not compliance_data["violations"]:
-                    violations = []
-                    for regulation in compliance_data.get("violated_regulations", []):
-                        violations.append({
-                            "framework": "Regulations",
-                            "issue": regulation,
-                            "description": compliance_data.get("explanation", "No explanation provided"),
-                            "severity": "high" if compliance_data.get("compliance_score", 0) > 70 else
-                            "medium" if compliance_data.get("compliance_score", 0) > 30 else "low",
-                            "remediation": "Review content to ensure compliance with relevant regulations."
-                        })
-                    compliance_data["violations"] = violations
-
-                # Add violations_count for quick reference
-                if "violations_count" not in compliance_data:
-                    compliance_data["violations_count"] = len(compliance_data.get("violations", []))
-
-                # Add summary if not provided
-                if "summary" not in compliance_data:
-                    if compliance_data.get("compliance_status") == "Compliant":
-                        compliance_data["summary"] = "Content appears to be compliant with regulations."
-                    else:
-                        violations = compliance_data.get("violated_regulations", [])
-                        if violations:
-                            compliance_data["summary"] = f"Found {len(violations)} potential compliance issues."
-                        else:
-                            compliance_data["summary"] = "Potential compliance issues detected."
-
-                # Add method and processing_time
-                compliance_data["method"] = "rag"
-                compliance_data["processing_time"] = time.time() - start_time
-                compliance_data["model_type"] = self.model_type
-                # IMPORTANT: Sanitize the model config before including it in response
-                compliance_data["model_config"] = self._sanitize_config_for_response(self.model_config)
-
-                # Add empty rule_matches for compatibility
-                if "rule_matches" not in compliance_data:
-                    compliance_data["rule_matches"] = {}
-
-                # Add frameworks_checked if not provided
-                if "frameworks_checked" not in compliance_data:
-                    compliance_data["frameworks_checked"] = ["GDPR", "HIPAA", "CCPA", "AI_ACT", "ETHICAL_AI"]
-
-                # Ensure explanation is always filled from summary if empty
-                if not compliance_data.get("explanation") or compliance_data.get("explanation") == "Unknown":
-                    compliance_data["explanation"] = compliance_data.get("summary", "No explanation provided")
-
-                logger.info(f"Compliance evaluation completed in {time.time() - start_time:.2f} seconds")
-                return compliance_data
-
-            except Exception as direct_error:
-                logger.error(f"Error using direct RAG model approach: {direct_error}")
-                logger.error(traceback.format_exc())
-
-                # Create error response
-                error_response = {
-                    "compliance_score": 100,  # High score = high risk
-                    "compliance_status": "Error",
-                    "violated_regulations": [],
-                    "violations": [],
-                    "violations_count": 0,
-                    "explanation": f"Error using RAG model: {str(direct_error)}",
-                    "summary": f"Error: {str(direct_error)}",
-                    "method": "error",
-                    "frameworks_checked": [],
-                    "processing_time": time.time() - start_time,
-                    "error_message": str(direct_error),
-                    "rule_matches": {}
-                }
-
-                return error_response
-
-        except Exception as e:
-            logger.error(f"Unexpected error during compliance evaluation: {e}")
-            logger.error(traceback.format_exc())
-
-            # Create error response
-            error_response = {
-                "compliance_score": 100,  # High score = high risk
-                "compliance_status": "Error",
-                "status": "error",
-                "violated_regulations": [],
-                "violations": [],
-                "violations_count": 0,
-                "explanation": f"Unexpected error during compliance evaluation: {str(e)}",
-                "summary": f"Error: {str(e)}",
-                "method": "error",
-                "frameworks_checked": [],
-                "processing_time": time.time() - start_time,
-                "error_message": str(e),
-                "rule_matches": {}
+            # Prepare template_vars
+            # Start with basic variables
+            template_vars = {
+                "context": "\n".join(context_documents),
+                "query_text": text,
             }
 
-            return error_response
+            # Add 'frameworks' to template_vars, using default from prompt_template if available
+            # The prompt_template.variables is a list of variable names extracted from template string.
+            # The metadata for defaults should be accessed from prompt_template.metadata
+            frameworks_default = ["GDPR", "HIPAA", "CCPA", "AI_ACT", "ETHICAL_AI"] # Fallback default
+            if self.prompt_template.metadata and 'variables' in self.prompt_template.metadata:
+                for var_meta in self.prompt_template.metadata['variables']:
+                    if isinstance(var_meta, dict) and var_meta.get('name') == 'frameworks' and 'default' in var_meta:
+                        frameworks_default = var_meta['default']
+                        break
+            template_vars["frameworks"] = self.model_config.get("frameworks", frameworks_default)
+
+
+            # Validate variables: Check if all variables in self.prompt_template.variables are in template_vars
+            # The PromptTemplate class from prompt_manager.py has a `variables` attribute (list of strings)
+            # and a `render` method that will raise UndefinedError if a variable is missing.
+            # No explicit `validate_variables` method was in the provided PromptTemplate class.
+            # We will rely on the render method's error handling or ensure all variables are present.
+            # For now, ensure 'context' and 'query_text' are present, 'frameworks' has a default.
+            # The PromptTemplate's render method itself will raise an error if a required variable is missing.
+
+            prompt_str = self.prompt_template.render(**template_vars)
+
+            model_c = ModelConfig(
+                provider=self.provider,
+                model_id=self.model_id,
+                api_key=self.api_key,
+                params=self.model_config  # Pass other params like temperature, max_tokens
+            )
+
+            raw_response = self.unified_api.generate_response(prompt_str, model_c)
+
+            # Response Parsing and Formatting
+            compliance_data = {}
+            try:
+                parsed_output = json.loads(raw_response)
+
+                # Use response_config from prompt_template metadata
+                response_config = self.prompt_template.metadata.get('response_config', {})
+
+                if response_config.get('format') == 'json':
+                    required_fields = response_config.get('required_fields', [])
+                    for field_name in required_fields:
+                        if field_name not in parsed_output:
+                            logger.warning(f"Required field '{field_name}' not in LLM response.")
+                            # Apply sensible defaults for critical missing fields
+                            if field_name == "compliance_score": parsed_output[field_name] = 50
+                            elif field_name == "compliance_status": parsed_output[field_name] = "Unknown"
+                            elif field_name == "summary": parsed_output[field_name] = "No summary provided."
+                            elif field_name == "violations": parsed_output[field_name] = []
+
+                    validation_rules = response_config.get('validation', {})
+                    for field, rules in validation_rules.items():
+                        if field in parsed_output:
+                            value = parsed_output[field]
+                            # Basic type validation and range checks as per rules
+                            if rules.get('type') == 'integer':
+                                if not isinstance(value, int):
+                                    logger.warning(f"Field '{field}' expected integer, got {type(value)}. Value: {value}")
+                                if 'min' in rules and isinstance(value, (int, float)) and value < rules['min']:
+                                    logger.warning(f"Field '{field}' value {value} below min {rules['min']}")
+                                if 'max' in rules and isinstance(value, (int, float)) and value > rules['max']:
+                                    logger.warning(f"Field '{field}' value {value} above max {rules['max']}")
+                            elif rules.get('type') == 'string' and 'allowed_values' in rules:
+                                if value not in rules['allowed_values']:
+                                    logger.warning(f"Field '{field}' value '{value}' not in allowed_values: {rules['allowed_values']}")
+                    compliance_data = parsed_output
+                else:  # Handle non-JSON or text format default
+                    compliance_data = {
+                        "summary": raw_response, "compliance_score": 50,
+                        "compliance_status": "Unknown", "violations": []
+                    }
+
+            except json.JSONDecodeError as e:
+                logger.error(f"Failed to parse LLM response as JSON: {e}. Raw response: {raw_response[:500]}")
+                compliance_data = {
+                    "compliance_score": 100, "compliance_status": "Error",
+                    "summary": "Failed to parse LLM response.",
+                    "explanation": f"LLM response was not valid JSON: {raw_response[:200]}...",
+                    "violations": [],
+                }
+
+            # Ensure all standard evaluator output fields are present
+            compliance_data.setdefault("compliance_score", 50) # Default score if missing
+            compliance_data.setdefault("compliance_status", "Unknown") # Default status
+            compliance_data.setdefault("summary", "No summary provided.")
+            # Ensure explanation is populated, defaulting to summary if not present
+            compliance_data.setdefault("explanation", compliance_data["summary"])
+            compliance_data.setdefault("violations", [])
+            compliance_data.setdefault("violations_count", len(compliance_data["violations"]))
+            # Ensure 'frameworks_checked' uses the actual frameworks list sent to the prompt
+            compliance_data.setdefault("frameworks_checked", template_vars.get("frameworks", []))
+
+            # Add metadata
+            compliance_data["method"] = "llm_prompt"
+            compliance_data["processing_time"] = time.time() - start_time
+            compliance_data["provider"] = self.provider
+            compliance_data["model_id"] = self.model_id
+
+            # Ensure all violation items have standard fields (similar to original RAG logic)
+            for violation in compliance_data.get("violations", []):
+                violation.setdefault("framework", "GENERAL")
+                violation.setdefault("issue", "Compliance issue")
+                violation.setdefault("description", violation.get("issue", "Undescribed compliance issue"))
+                violation.setdefault("severity", "medium")
+                violation.setdefault("remediation", "Review and revise content to address compliance concerns.")
+
+            # Add empty rule_matches for compatibility if not present from LLM
+            compliance_data.setdefault("rule_matches", {})
+
+
+            logger.info(f"LLM-based compliance evaluation completed in {compliance_data['processing_time']:.2f} seconds.")
+            return compliance_data
+
+        except Exception as e:
+            logger.error(f"Error during LLM-based compliance evaluation: {e}")
+            logger.error(traceback.format_exc())
+            # Fallback to a structured error response
+            return {
+                "compliance_score": 100,  # Max risk
+                "compliance_status": "Error",
+                "summary": f"Error during evaluation: {str(e)}",
+                "explanation": f"An unexpected error occurred: {str(e)}",
+                "violations": [],
+                "violations_count": 0,
+                "frameworks_checked": template_vars.get("frameworks", []) if 'template_vars' in locals() else [],
+                "method": "error",
+                "processing_time": time.time() - start_time,
+                "provider": self.provider,
+                "model_id": self.model_id,
+                "error_message": str(e)
+            }
 
     def _rule_based_analysis(self, text: str) -> Dict[str, Any]:
         """

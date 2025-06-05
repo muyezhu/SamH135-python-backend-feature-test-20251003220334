@@ -22,7 +22,8 @@ import re
 from datetime import datetime
 import logging
 import aiohttp
-
+import yaml # Added for prompt validation
+from jinja2 import Template, TemplateSyntaxError # Added for prompt validation/preview
 
 # Set up proper signal handling and memory management
 def setup_signal_handlers():
@@ -149,8 +150,8 @@ sys.path.append(str(project_root))
 
 # Import framework components
 from framework.core.registry import Registry
-from framework.utils.prompts import load_prompts, PromptCollection
-from framework.rag_backend.utils.rag_registry import RAGModelRegistry
+from framework.utils.prompts import load_prompts, PromptCollection # Old prompt system
+from framework.utils.prompt_manager import prompt_manager # New prompt manager
 
 # Create a thread pool executor with limited workers to prevent memory issues
 _thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="api-worker")
@@ -197,79 +198,6 @@ def get_embeddings_model():
             logger.error(traceback.format_exc())
             raise
     return embeddings_model
-
-
-def init_milvus_collection():
-    """Initialize Milvus collection with enhanced error handling."""
-    logger.info("Attempting to initialize Milvus collection using existing 'default' connection.")
-    try:
-        from pymilvus import utility, connections
-        from framework.utils.container_utils import get_service_host
-
-        if "default" not in connections.list_connections():
-            logger.error("Milvus 'default' connection not found in connections list.")
-            host = get_service_host("milvus", "localhost")
-            port = os.environ.get("MILVUS_PORT", "19530")
-            logger.warning(f"Attempting to re-establish Milvus 'default' connection to {host}:{port}")
-            try:
-                connections.connect("default", host=host, port=port)
-                logger.info(f"Successfully re-established Milvus 'default' connection to {host}:{port}.")
-            except Exception as recon_e:
-                logger.error(f"Failed to re-establish Milvus 'default' connection: {recon_e}")
-                raise Exception(f"Milvus 'default' connection not established and reconnect failed: {recon_e}")
-        else:
-            logger.info("Confirmed 'default' Milvus connection is available.")
-
-        milvus_host_lc = os.getenv("MILVUS_HOST", "localhost")
-        milvus_port_lc = os.getenv("MILVUS_PORT", "19530")
-
-        if utility.has_collection(COLLECTION_NAME, using="default"):
-            logger.info(f"Using existing Milvus collection: '{COLLECTION_NAME}' with 'default' connection.")
-            embeddings = get_embeddings_model()
-            return MilvusVectorStore(
-                embedding_function=embeddings,
-                collection_name=COLLECTION_NAME,
-                connection_args={"host": milvus_host_lc, "port": milvus_port_lc},
-                text_field="page_content"
-            )
-
-        logger.info(f"Creating new Milvus collection: '{COLLECTION_NAME}' with 'default' connection.")
-        embeddings = get_embeddings_model()
-        return MilvusVectorStore.from_texts(
-            texts=["initialization document"],
-            embedding=embeddings,
-            collection_name=COLLECTION_NAME,
-            connection_args={"host": milvus_host_lc, "port": milvus_port_lc},
-            text_field="page_content"
-        )
-    except Exception as e:
-        logger.error(f"Failed to initialize Milvus collection '{COLLECTION_NAME}': {e}")
-        logger.error(traceback.format_exc())
-        return None
-
-
-def discover_rag_models():
-    """Discover and register available RAG models with error handling."""
-    rag_models_path = Path(__file__).parent / "framework" / "rag_backend" / "models"
-
-    for module_info in pkgutil.iter_modules([str(rag_models_path)]):
-        if module_info.name.startswith("__"):
-            continue
-
-        module_name = f"framework.rag_backend.models.{module_info.name}"
-        try:
-            module = importlib.import_module(module_name)
-            from framework.rag_backend.utils.base_rag_model import BaseRAGModel
-
-            for name, obj in inspect.getmembers(module):
-                if (inspect.isclass(obj) and
-                        issubclass(obj, BaseRAGModel) and
-                        obj != BaseRAGModel):
-                    RAGModelRegistry.register(obj)
-                    logger.info(f"Discovered RAG model: {obj.get_name()}")
-        except Exception as e:
-            logger.error(f"Error loading RAG model module {module_info.name}: {e}")
-            logger.error(traceback.format_exc())
 
 
 @asynccontextmanager
@@ -331,18 +259,6 @@ async def lifespan(app: FastAPI):
             logger.warning(f"Failed to initialize Milvus vector store for collection '{COLLECTION_NAME}'.")
     except Exception as e:
         logger.error(f"Error initializing Milvus vector store: {e}")
-        logger.error(traceback.format_exc())
-
-    # Discover and register RAG models
-    try:
-        discover_rag_models()
-        registered_models = RAGModelRegistry.list_models()
-        if registered_models:
-            logger.info(f"Discovered RAG models: {registered_models}")
-        else:
-            logger.warning("No RAG models discovered")
-    except Exception as e:
-        logger.error(f"Error discovering RAG models: {e}")
         logger.error(traceback.format_exc())
 
     # Initialize HuggingFace model preloading with conservative settings
@@ -409,23 +325,6 @@ app.add_middleware(
 Registry.discover_evaluators()
 Registry.discover_llm_interfaces()
 
-# Create the RAG router
-rag_router = APIRouter(prefix="/rag", tags=["rag"])
-
-
-@rag_router.options("/chatbot")
-async def options_chatbot():
-    """Handle OPTIONS request for CORS preflight."""
-    return {}
-
-
-# Define RAG-specific models
-class RagQuery(BaseModel):
-    text: str
-    model_type: Optional[str] = None
-    configuration: Optional[Dict[str, Any]] = None
-
-
 # Milvus Document Management Models
 MilvusDocumentID = Union[int, str]
 
@@ -470,221 +369,75 @@ class PaginatedMilvusDocumentResponse(BaseModel):
     has_more: bool
 
 
-# Create an in-memory store for results with automatic cleanup
-_rag_results_store = {}
-_store_cleanup_lock = threading.Lock()
+# Pydantic models for Prompt Templates endpoint
+class PromptTemplateInfo(BaseModel):
+    name: str
+    description: Optional[str] = None
+    category: Optional[str] = None
+    version: Optional[str] = None
+    variables: Optional[List[str]] = None # Add variables list
 
 
-def cleanup_old_results():
-    """Clean up old results to prevent memory leaks."""
-    current_time = time.time()
-    with _store_cleanup_lock:
-        keys_to_remove = [
-            key for key, value in _rag_results_store.items()
-            if current_time - value.get("start_time", 0) > 3600  # 1 hour
-        ]
-        for key in keys_to_remove:
-            _rag_results_store.pop(key, None)
+class PromptTemplateListResponse(BaseModel):
+    success: bool
+    templates: List[PromptTemplateInfo]
 
 
-@rag_router.post("/chatbot")
-async def chatbot(query: RagQuery, background_tasks: BackgroundTasks):
-    """Process a compliance query using RAG and configurable models."""
-    global vector_store
+# Pydantic models for Prompt Template CRUD operations
+class PromptTemplateCreateRequest(BaseModel):
+    name: str
+    description: Optional[str] = None
+    version: Optional[str] = "1.0.0"
+    category: Optional[str] = "custom"
+    variables: Optional[List[Dict[str, Any]]] = [] # e.g., [{"name": "var1", "description": "desc", "required": True, "default": "val"}]
+    system_prompt: Optional[str] = None
+    prompt_template: str # The main template string
+    response_config: Optional[Dict[str, Any]] = {}
 
-    try:
-        # Clean up old results periodically
-        cleanup_old_results()
+class PromptTemplateUpdateRequest(BaseModel):
+    name: Optional[str] = None # Usually not changed, but included if name itself is updatable via this
+    description: Optional[str] = None
+    version: Optional[str] = None
+    category: Optional[str] = None
+    variables: Optional[List[Dict[str, Any]]] = None
+    system_prompt: Optional[str] = None
+    prompt_template: Optional[str] = None
+    response_config: Optional[Dict[str, Any]] = None
 
-        logger.info(f"Received query: {query.model_dump()}")
-        query_text = query.text
+class PromptTemplateResponse(BaseModel): # For single template responses (create/update)
+    success: bool
+    template: Optional[PromptTemplateInfo] = None # Re-use PromptTemplateInfo
+    error: Optional[str] = None
 
-        start_time = time.time()
-        if vector_store is None:
-            try:
-                vector_store = init_milvus_collection()
-                if vector_store is None:
-                    raise HTTPException(status_code=500, detail="Vector store not initialized")
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"Vector store initialization failed: {str(e)}")
-
-        retriever = vector_store.as_retriever(
-            search_type="similarity",
-            search_kwargs={"k": 5}
-        )
-
-        def get_docs():
-            return retriever.invoke(query_text)
-
-        docs = await asyncio.get_event_loop().run_in_executor(_thread_pool, get_docs)
-        retrieved_text = [doc.page_content for doc in docs]
-        logger.info(f"Vector search took {time.time() - start_time:.2f} seconds, found {len(retrieved_text)} chunks")
-
-        request_id = str(uuid.uuid4())
-
-        try:
-            def generate_with_timeout():
-                try:
-                    if query.model_type:
-                        try:
-                            model_config = query.configuration or {}
-                            rag_model = RAGModelRegistry.get_model(query.model_type, **model_config)
-                            return rag_model.generate_output(retrieved_text, query_text)
-                        except ValueError as e:
-                            logger.error(f"Unknown RAG model {query.model_type}: {e}")
-                            error_response = {
-                                "compliance_status": "Error",
-                                "violated_regulations": [],
-                                "explanation": f"Unknown RAG model: {query.model_type}. Available models: {RAGModelRegistry.list_models()}"
-                            }
-                            return json.dumps(error_response, indent=2)
-                        except Exception as e:
-                            logger.error(f"Error using specified RAG model {query.model_type}: {e}")
-                            logger.error(traceback.format_exc())
-                            error_response = {
-                                "compliance_status": "Error",
-                                "violated_regulations": [],
-                                "explanation": f"Error using RAG model {query.model_type}: {str(e)}"
-                            }
-                            return json.dumps(error_response, indent=2)
-                    else:
-                        # Use default model selection logic - fallback to first available model
-                        available_models = RAGModelRegistry.list_models()
-                        if available_models:
-                            default_model_type = available_models[0]
-                            try:
-                                rag_model = RAGModelRegistry.get_model(default_model_type)
-                                return rag_model.generate_output(retrieved_text, query_text)
-                            except Exception as e:
-                                error_response = {
-                                    "compliance_status": "Error",
-                                    "violated_regulations": [],
-                                    "explanation": f"Error using default RAG model {default_model_type}: {str(e)}"
-                                }
-                                return json.dumps(error_response, indent=2)
-                        else:
-                            error_response = {
-                                "compliance_status": "Error",
-                                "violated_regulations": [],
-                                "explanation": "No RAG models available"
-                            }
-                            return json.dumps(error_response, indent=2)
-                except Exception as e:
-                    logger.error(f"Error in generate function: {e}")
-                    logger.error(traceback.format_exc())
-                    error_response = {
-                        "compliance_status": "Error",
-                        "violated_regulations": [],
-                        "explanation": f"Error generating output: {str(e)}"
-                    }
-                    return json.dumps(error_response, indent=2)
-
-            # Try with a shorter timeout for quick responses
-            output = await asyncio.wait_for(
-                asyncio.get_event_loop().run_in_executor(_thread_pool, generate_with_timeout),
-                timeout=5.0
-            )
-            logger.info(f"Immediate processing succeeded in less than 5 seconds")
-            return {"outputs": output}
-
-        except asyncio.TimeoutError:
-            logger.info(
-                f"Request will take longer than 5 seconds, switching to background processing with ID {request_id}")
-
-            with _store_cleanup_lock:
-                _rag_results_store[request_id] = {
-                    "status": "processing",
-                    "start_time": time.time(),
-                    "output": None,
-                    "error": None
-                }
-
-            background_tasks.add_task(
-                _process_rag_request_background,
-                request_id=request_id,
-                model_type=query.model_type,
-                model_config=query.configuration or {},
-                retrieved_text=retrieved_text,
-                query_text=query_text
-            )
-
-            return {
-                "status": "processing",
-                "request_id": request_id,
-                "message": "Request is being processed. Poll /rag/status/{request_id} for updates."
-            }
-
-    except Exception as e:
-        logger.error(f"Error in chatbot endpoint: {e}")
-        logger.error(traceback.format_exc())
-        raise HTTPException(status_code=500, detail=str(e))
+class PromptTemplateDeleteResponse(BaseModel):
+    success: bool
+    message: Optional[str] = None
+    error: Optional[str] = None
 
 
-async def _process_rag_request_background(
-        request_id: str,
-        model_type: str,
-        model_config: Dict[str, Any],
-        retrieved_text: List[str],
-        query_text: str
-):
-    """Process a RAG request in the background with proper error handling."""
-    try:
-        if model_type:
-            rag_model = RAGModelRegistry.get_model(model_type, **model_config)
-        else:
-            # Use first available model as default
-            available_models = RAGModelRegistry.list_models()
-            if not available_models:
-                raise Exception("No RAG models available")
-            rag_model = RAGModelRegistry.get_model(available_models[0])
+# Pydantic models for Prompt Template Validation
+class PromptTemplateValidateRequest(BaseModel):
+    template_content: str # YAML content as a string
 
-        output = rag_model.generate_output(retrieved_text, query_text)
+class PromptValidationDetail(BaseModel):
+    message: str
+    type: str # e.g., "YAML_ERROR", "JINJA_SYNTAX_ERROR", "MISSING_FIELD"
+    field: Optional[str] = None
+    line: Optional[int] = None # If possible to determine
 
-        with _store_cleanup_lock:
-            if request_id in _rag_results_store:  # Check if still exists
-                start_time = _rag_results_store[request_id].get("start_time", time.time())
-                _rag_results_store[request_id] = {
-                    "status": "completed",
-                    "output": output,
-                    "end_time": time.time(),
-                    "processing_time": time.time() - start_time
-                }
+class PromptTemplateValidateResponse(BaseModel):
+    is_valid: bool
+    errors: List[PromptValidationDetail] = []
+    data: Optional[Dict[str, Any]] = None # Parsed template data if valid
 
-        logger.info(f"Background processing completed for request {request_id}")
+# Pydantic models for Prompt Preview
+class PromptPreviewRequest(BaseModel):
+    variables: Dict[str, Any] = {}
 
-    except Exception as e:
-        logger.error(f"Error in background processing for request {request_id}: {e}")
-        logger.error(traceback.format_exc())
-
-        with _store_cleanup_lock:
-            if request_id in _rag_results_store:  # Check if still exists
-                start_time = _rag_results_store[request_id].get("start_time", time.time())
-                _rag_results_store[request_id] = {
-                    "status": "error",
-                    "error": str(e),
-                    "end_time": time.time(),
-                    "processing_time": time.time() - start_time
-                }
-
-
-@rag_router.get("/status/{request_id}")
-async def get_rag_status(request_id: str):
-    """Get the status of a RAG request."""
-    if request_id not in _rag_results_store:
-        raise HTTPException(status_code=404, detail="Request ID not found")
-
-    result = _rag_results_store[request_id]
-
-    # Clean up completed results after a delay
-    if result["status"] in ["completed", "error"]:
-        def delayed_cleanup():
-            time.sleep(60)  # Wait 1 minute before cleanup
-            with _store_cleanup_lock:
-                _rag_results_store.pop(request_id, None)
-
-        threading.Thread(target=delayed_cleanup, daemon=True).start()
-
-    return result
+class PromptPreviewResponse(BaseModel):
+    success: bool
+    rendered_prompt: Optional[str] = None
+    error: Optional[str] = None
 
 
 # Process PDF with LangChain
@@ -857,9 +610,6 @@ async def upload_pdf(file: UploadFile = File(...)):
         logger.error(traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
-
-# Add RAG router to the app
-app.include_router(rag_router)
 
 # Placeholder for Milvus router (to be fully initialized later)
 milvus_router = APIRouter(prefix="/milvus", tags=["milvus_ops"])
@@ -1376,34 +1126,6 @@ async def list_documents_in_collection(
 # Include the Milvus router in the app
 app.include_router(milvus_router)
 
-@app.get("/api/rag/models")
-async def get_rag_models():
-    """Get available RAG models with their configuration options."""
-    try:
-        models = RAGModelRegistry.list_models()
-        model_info = []
-
-        for model_name in models:
-            model_class = RAGModelRegistry._models[model_name]
-            model_info.append({
-                "id": model_name,
-                "name": model_class.get_name(),
-                "configuration_options": model_class.get_configuration_schema()
-            })
-
-        return {
-            "success": True,
-            "data": model_info
-        }
-    except Exception as e:
-        logger.error(f"Error retrieving RAG models: {e}")
-        logger.error(traceback.format_exc())
-        return {
-            "success": False,
-            "error": str(e)
-        }
-
-
 # TestRequest model for the API Server
 class RagConfiguration(BaseModel):
     model_type: str
@@ -1412,11 +1134,11 @@ class RagConfiguration(BaseModel):
 
 # Updated TestRequest model
 class TestRequest(BaseModel):
-    model_type: str
-    configuration: Dict[str, Any]
-    prompt: str
+    model_type: str  # Provider for the main LLM
+    configuration: Dict[str, Any] # Config for the main LLM
+    prompt: str # Prompt for the main LLM
     selected_tests: List[str]
-    rag_configuration: Optional[Dict[str, Any]] = None
+    prompt_template: Optional[str] = None # For evaluators like GenericComplianceEvaluator
 
 
 class PromptLoadRequest(BaseModel):
@@ -1546,74 +1268,45 @@ async def run_test(request: TestRequest):
                     raise ValueError(f"Evaluator {test_name} not found")
 
                 metadata = evaluator_class.get_metadata()
-                supports_rag = getattr(metadata, "supports_rag", False)
+                supports_rag = getattr(metadata, "supports_rag", False) # Keep for RAG-aware evaluators if any
 
-                # Initialize the evaluator with appropriate parameters
-                if supports_rag and request.rag_configuration:
-                    rag_config_from_request = request.rag_configuration # This is the whole rag_configuration object
-
-                    # Start with the nested 'configuration' dictionary if it exists, otherwise empty dict
-                    current_model_config = rag_config_from_request.get("configuration", {}).copy()
-
-                    # If 'api_key' is a direct attribute of rag_config_from_request, 
-                    # ensure it's in current_model_config, potentially overwriting if already present in nested.
-                    if "api_key" in rag_config_from_request:
-                        current_model_config["api_key"] = rag_config_from_request["api_key"]
+                evaluator_kwargs = {}
+                if metadata.name == "Generic Compliance Analysis": # Check for GenericComplianceEvaluator
+                    evaluator_kwargs['provider'] = request.model_type # Main model's provider
+                    # Assuming model_id for the evaluator's LLM is part of the main model's configuration
+                    # or a general config. This might need refinement based on how users specify this.
+                    # For now, let's assume 'model_id' in request.configuration is for the *evaluator's* LLM
+                    # if GenericComplianceEvaluator is chosen.
+                    evaluator_kwargs['model_id'] = request.configuration.get('model_id')
+                    evaluator_kwargs['api_key'] = request.configuration.get('api_key') # API key for evaluator's LLM
                     
-                    # The logging for config_to_log (already added in a previous step) should reflect this 'current_model_config'
-                    config_to_log = current_model_config.copy()
-                    if "api_key" in config_to_log:
-                        config_to_log["api_key"] = "***REDACTED***"
-                    logger.info(f"Evaluator '{test_name}' (RAG): Initializing RAG model with config: {config_to_log}")
+                    if request.prompt_template:
+                        evaluator_kwargs['prompt_template'] = request.prompt_template
 
-                    evaluator = Registry.get_evaluator(
-                        test_name,
-                        model_type=rag_config_from_request.get("model_type"),
-                        model_config=current_model_config # Pass the correctly merged config
-                    )
-                else:
-                    # Standard initialization without RAG parameters
-                    evaluator = Registry.get_evaluator(test_name)
+                    # Pass other parameters from request.configuration that might be relevant for **model_config
+                    # Exclude keys already explicitly set or not part of model_config for the evaluator
+                    evaluator_model_config = request.configuration.copy()
+                    evaluator_model_config.pop('model_id', None)
+                    evaluator_model_config.pop('api_key', None)
+                    evaluator_kwargs.update(evaluator_model_config)
 
-                # Check if evaluator supports RAG and vector store is available
+                evaluator = Registry.get_evaluator(test_name, **evaluator_kwargs)
+
+                # Evaluation logic considering RAG support (vector_store)
+                # This part remains similar, but evaluator is now initialized with more context
                 if supports_rag and vector_store is not None:
-                    # Get RAG model if configuration is provided
-                    rag_model = None
-                    if request.rag_configuration:
-                        try:
-                            rag_model_type = request.rag_configuration.get("model_type")
-                            rag_config = request.rag_configuration.get("configuration", {})
-
-                            if rag_model_type:
-                                rag_model = RAGModelRegistry.get_model(rag_model_type, **rag_config)
-                                logger.info(f"Using configured RAG model {rag_model_type} for evaluator {test_name}")
-                        except Exception as e:
-                            logger.error(f"Error initializing RAG model: {e}")
-                            logger.error(traceback.format_exc())
-
-                    # Try to pass vector_store and rag_model if supported
                     try:
-                        # Check if the evaluator accepts these parameters
                         import inspect
                         sig = inspect.signature(evaluator.evaluate)
-
-                        kwargs = {}
+                        eval_params = {}
                         if 'vector_store' in sig.parameters:
-                            kwargs['vector_store'] = vector_store
-
-                        if 'rag_model' in sig.parameters and rag_model:
-                            kwargs['rag_model'] = rag_model
-
-                        if kwargs:
-                            evaluation = evaluator.evaluate(response, **kwargs)
-                        else:
-                            evaluation = evaluator.evaluate(response)
+                            eval_params['vector_store'] = vector_store
+                        # Note: GenericComplianceEvaluator's evaluate now takes vector_store directly
+                        evaluation = evaluator.evaluate(response, **eval_params)
                     except TypeError as e:
-                        # Handle the case where the method doesn't accept our parameters
-                        logger.warning(f"TypeError when passing parameters to {test_name}: {e}")
+                        logger.warning(f"TypeError passing vector_store to {test_name}: {e}. Evaluating without it.")
                         evaluation = evaluator.evaluate(response)
                 else:
-                    # Standard evaluation without RAG
                     evaluation = evaluator.evaluate(response)
 
                 interpretation = evaluator.interpret(evaluation)
@@ -1642,7 +1335,6 @@ async def run_test(request: TestRequest):
                 "metadata": {
                     "model_type": request.model_type,
                     "configuration": request.configuration,
-                    "rag_configuration": request.rag_configuration,
                     "timestamp": datetime.now().isoformat()
                 }
             }
@@ -1879,7 +1571,6 @@ async def run_batch_test(request: dict):
         configuration = request.get("configuration", {})
         prompts = request.get("prompts", [])
         selected_tests = request.get("selected_tests", [])
-        rag_configuration = request.get("rag_configuration")
 
         # Validate required fields
         if not model_ids:
@@ -1933,33 +1624,32 @@ async def run_batch_test(request: dict):
                                 metadata = evaluator_class.get_metadata()
                                 supports_rag = getattr(metadata, "supports_rag", False)
 
-                                # Initialize the evaluator with appropriate parameters
-                                if supports_rag and rag_configuration:
-                                    # Only pass RAG configuration to evaluators that support it
-                                    evaluator = Registry.get_evaluator(
-                                        test_name,
-                                        model_type=rag_configuration.get("model_type"),
-                                        model_config=rag_configuration.get("configuration", {})
-                                    )
-                                else:
-                                    # Standard initialization without RAG parameters
-                                    evaluator = Registry.get_evaluator(test_name)
+                                evaluator_kwargs = {}
+                                if metadata.name == "Generic Compliance Analysis": # Check for GenericComplianceEvaluator
+                                    evaluator_kwargs['provider'] = model_id # Provider for the evaluator's LLM
+                                    evaluator_kwargs['model_id'] = model_id # Model for the evaluator's LLM
+                                    evaluator_kwargs['api_key'] = configuration.get('api_key')
 
-                                # Evaluate based on RAG support
+                                    # Pass through other general config params
+                                    evaluator_model_config = configuration.copy()
+                                    evaluator_model_config.pop('api_key', None) # Already handled
+                                    # If 'model_id' was meant to be different for evaluator, it should be popped too.
+                                    # For now, assume 'model_id' in 'configuration' is not for the evaluator if provider is model_id from loop.
+                                    evaluator_kwargs.update(evaluator_model_config)
+
+                                evaluator = Registry.get_evaluator(test_name, **evaluator_kwargs)
+
+                                # Evaluation logic considering RAG support (vector_store)
                                 if supports_rag and vector_store is not None:
                                     try:
                                         import inspect
                                         sig = inspect.signature(evaluator.evaluate)
-
-                                        kwargs = {}
+                                        eval_params = {}
                                         if 'vector_store' in sig.parameters:
-                                            kwargs['vector_store'] = vector_store
-
-                                        if kwargs:
-                                            evaluation = evaluator.evaluate(response, **kwargs)
-                                        else:
-                                            evaluation = evaluator.evaluate(response)
-                                    except TypeError:
+                                            eval_params['vector_store'] = vector_store
+                                        evaluation = evaluator.evaluate(response, **eval_params)
+                                    except TypeError as e:
+                                        logger.warning(f"TypeError passing vector_store to {test_name} in batch: {e}. Evaluating without it.")
                                         evaluation = evaluator.evaluate(response)
                                 else:
                                     evaluation = evaluator.evaluate(response)
@@ -2143,6 +1833,198 @@ def debug_gpu():
             "error": str(e),
             "traceback": traceback.format_exc()
         }
+
+
+@app.get("/api/prompts/templates", response_model=PromptTemplateListResponse)
+async def get_prompt_templates(category: Optional[str] = None):
+    """Get available prompt templates, optionally filtered by category."""
+    try:
+        # Note: prompt_manager.list_templates() currently does not support filtering by category.
+        # This functionality would need to be added to PromptManager class.
+        # For now, it will list all templates, and filtering can be done client-side or added later.
+        if category:
+            logger.warning(f"Category filtering for prompt templates ('{category}') is not yet fully implemented in PromptManager. Returning all templates.")
+            # To implement category filtering, PromptManager.list_templates would need an argument,
+            # and PromptTemplate objects would need a 'category' attribute, likely from metadata.
+            # Example of how it might work if PromptManager supported it:
+            # template_names = prompt_manager.list_templates(category=category)
+            template_names = prompt_manager.list_templates() # Current behavior
+        else:
+            template_names = prompt_manager.list_templates()
+
+        templates_info = []
+        for name in template_names:
+            template = prompt_manager.get_template(name)
+            if template:
+                # Extract metadata, providing defaults if not present
+                description = template.metadata.get("description", "No description available.")
+                template_category = template.metadata.get("category", "general")
+                version = template.metadata.get("version", "N/A")
+
+                templates_info.append(
+                    PromptTemplateInfo(
+                        name=template.name, # Using template.name which is the canonical name
+                        description=description,
+                        category=template_category,
+                        version=version,
+                        variables=template.variables # Extracted variables from the template content
+                    )
+                )
+        return PromptTemplateListResponse(success=True, templates=templates_info)
+    except Exception as e:
+        logger.error(f"Error retrieving prompt templates: {e}", exc_info=True)
+        # Return a Pydantic model even for errors if you want consistent error shapes.
+        # For now, raising HTTPException as per original plan.
+        raise HTTPException(status_code=500, detail="Failed to retrieve prompt templates")
+
+
+@app.post("/api/prompts/templates/validate", response_model=PromptTemplateValidateResponse)
+async def validate_prompt_template_content(request: PromptTemplateValidateRequest):
+    errors: List[PromptValidationDetail] = []
+    parsed_data: Optional[Dict[str, Any]] = None
+
+    try:
+        data = yaml.safe_load(request.template_content)
+        parsed_data = data # Store parsed data
+    except yaml.YAMLError as e:
+        # Attempt to find line number if available, though PyYAML's YAMLError might not always provide it directly in a simple form.
+        # For basic error reporting, the message from e is usually informative.
+        line = None
+        if hasattr(e, 'problem_mark') and e.problem_mark is not None:
+            line = e.problem_mark.line + 1 # problem_mark is 0-indexed
+        errors.append(PromptValidationDetail(message=f"Invalid YAML: {e}", type="YAML_ERROR", line=line))
+        return PromptTemplateValidateResponse(is_valid=False, errors=errors)
+
+    if not isinstance(data, dict):
+        errors.append(PromptValidationDetail(message="YAML content must be a dictionary (object).", type="STRUCTURE_ERROR"))
+        return PromptTemplateValidateResponse(is_valid=False, errors=errors, data=parsed_data)
+
+    # Check for required fields in the template structure
+    required_top_level_fields = ["name", "prompt_template"] # As per PromptTemplate class and common sense for a prompt
+    for field in required_top_level_fields:
+        if field not in data:
+            errors.append(PromptValidationDetail(message=f"Missing required top-level field: '{field}'", type="MISSING_FIELD", field=field))
+
+    # Check 'variables' structure if present
+    if "variables" in data and not isinstance(data["variables"], list):
+        errors.append(PromptValidationDetail(message="'variables' field must be a list of variable definitions.", type="TYPE_ERROR", field="variables"))
+    elif "variables" in data:
+        for i, var_def in enumerate(data["variables"]):
+            if not isinstance(var_def, dict) or "name" not in var_def:
+                errors.append(PromptValidationDetail(message=f"Variable definition at index {i} is invalid. Must be a dictionary with a 'name' key.", type="STRUCTURE_ERROR", field=f"variables[{i}]"))
+
+
+    prompt_str = data.get("prompt_template") # Get allows it to be None if missing
+    if not prompt_str or not isinstance(prompt_str, str) or not prompt_str.strip(): # Check if it's empty or not a string
+         errors.append(PromptValidationDetail(message="'prompt_template' field cannot be empty and must be a string.", type="MISSING_FIELD", field="prompt_template"))
+    else:
+        try:
+            Template(prompt_str) # Validate Jinja2 syntax
+        except TemplateSyntaxError as e:
+            errors.append(PromptValidationDetail(message=f"Invalid Jinja2 syntax in prompt_template: {e.message}", type="JINJA_SYNTAX_ERROR", field="prompt_template", line=e.lineno))
+        except Exception as e: # Catch other Jinja errors
+            errors.append(PromptValidationDetail(message=f"Error in Jinja2 template: {str(e)}", type="JINJA_ERROR", field="prompt_template"))
+
+    # Validate response_config structure if present
+    response_config = data.get("response_config")
+    if response_config:
+        if not isinstance(response_config, dict):
+            errors.append(PromptValidationDetail(message="'response_config' must be a dictionary.", type="TYPE_ERROR", field="response_config"))
+        else:
+            if "format" not in response_config: # format is a key part of response_config
+                errors.append(PromptValidationDetail(message="Missing 'format' in 'response_config'.", type="MISSING_FIELD", field="response_config.format"))
+            if "required_fields" in response_config and not isinstance(response_config["required_fields"], list):
+                errors.append(PromptValidationDetail(message="'required_fields' in 'response_config' must be a list.", type="TYPE_ERROR", field="response_config.required_fields"))
+            if "validation" in response_config and not isinstance(response_config["validation"], dict):
+                errors.append(PromptValidationDetail(message="'validation' in 'response_config' must be a dictionary.", type="TYPE_ERROR", field="response_config.validation"))
+
+    if errors:
+        return PromptTemplateValidateResponse(is_valid=False, errors=errors, data=parsed_data)
+
+    # If no errors, it's considered valid based on these checks
+    return PromptTemplateValidateResponse(is_valid=True, data=parsed_data)
+
+
+@app.post("/api/prompts/templates/{name}/preview", response_model=PromptPreviewResponse)
+async def preview_prompt_template(name: str, request: PromptPreviewRequest):
+    """Preview a rendered prompt template by its name, with provided variables."""
+    template = prompt_manager.get_template(name)
+    if not template:
+        raise HTTPException(status_code=404, detail=f"Prompt template '{name}' not found.")
+
+    try:
+        # The PromptTemplate's render method already logs a warning for missing variables
+        # and Jinja2 will raise an UndefinedError if a variable is used in the template string
+        # but not provided in request.variables and has no default in the template itself.
+        rendered_prompt = template.render(**request.variables)
+        return PromptPreviewResponse(success=True, rendered_prompt=rendered_prompt)
+    except Exception as e: # Catches Jinja's UndefinedError among others
+        logger.error(f"Error rendering template '{name}' for preview: {e}", exc_info=True)
+        return PromptPreviewResponse(success=False, error=f"Failed to render template: {str(e)}")
+
+
+@app.post("/api/prompts/templates", response_model=PromptTemplateResponse)
+async def create_prompt_template(request: PromptTemplateCreateRequest):
+    """Create a new prompt template."""
+    try:
+        template_data = request.model_dump()
+        # The 'variables' in PromptTemplateCreateRequest is already in the correct format List[Dict[str,Any]]
+        # So, it can be directly passed to prompt_manager.add_template
+        created_template = prompt_manager.add_template(template_data, persist=True)
+
+        template_info = PromptTemplateInfo(
+            name=created_template.name,
+            description=created_template.description,
+            category=created_template.category,
+            version=created_template.version,
+            variables=[v['name'] for v in created_template.variables_metadata] if created_template.variables_metadata else created_template.variables
+        )
+        return PromptTemplateResponse(success=True, template=template_info)
+    except ValueError as ve: # Catch specific error for existing template
+        logger.warning(f"Failed to create template: {ve}")
+        raise HTTPException(status_code=409, detail=str(ve)) # 409 Conflict
+    except Exception as e:
+        logger.error(f"Error creating prompt template: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to create prompt template: {str(e)}")
+
+@app.put("/api/prompts/templates/{name}", response_model=PromptTemplateResponse)
+async def update_prompt_template_endpoint(name: str, request: PromptTemplateUpdateRequest):
+    """Update an existing prompt template."""
+    try:
+        template_data = request.model_dump(exclude_unset=True)
+        if not template_data:
+            raise HTTPException(status_code=400, detail="No update data provided.")
+
+        updated_template = prompt_manager.update_template(name, template_data, persist=True)
+        if not updated_template:
+            raise HTTPException(status_code=404, detail=f"Prompt template '{name}' not found.")
+
+        template_info = PromptTemplateInfo(
+            name=updated_template.name,
+            description=updated_template.description,
+            category=updated_template.category,
+            version=updated_template.version,
+            variables=[v['name'] for v in updated_template.variables_metadata] if updated_template.variables_metadata else updated_template.variables
+        )
+        return PromptTemplateResponse(success=True, template=template_info)
+    except ValueError as ve: # Catch errors like name change collision
+        logger.warning(f"Failed to update template '{name}': {ve}")
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error updating prompt template '{name}': {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to update prompt template '{name}': {str(e)}")
+
+@app.delete("/api/prompts/templates/{name}", response_model=PromptTemplateDeleteResponse)
+async def delete_prompt_template_endpoint(name: str):
+    """Delete a prompt template."""
+    try:
+        success = prompt_manager.delete_template(name, persist=True)
+        if not success:
+            raise HTTPException(status_code=404, detail=f"Prompt template '{name}' not found or already deleted.")
+        return PromptTemplateDeleteResponse(success=True, message=f"Prompt template '{name}' deleted successfully.")
+    except Exception as e:
+        logger.error(f"Error deleting prompt template '{name}': {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to delete prompt template '{name}': {str(e)}")
 
 
 if __name__ == "__main__":

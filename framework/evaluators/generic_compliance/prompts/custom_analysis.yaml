@@ -1,0 +1,13 @@
+name: "Custom Compliance Analysis"
+description: "A custom compliance analysis template for the generic compliance evaluator."
+version: "1.0.0"
+category: "compliance"
+variables:
+  - name: "context"
+    required: true
+  - name: "query_text"
+    required: true
+prompt_template: |
+  Custom analysis for: {{ query_text }}. Context: {{ context }}.
+response_config:
+  format: "json"

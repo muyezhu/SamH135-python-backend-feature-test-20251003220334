@@ -1,0 +1,13 @@
+name: "Evaluator-Specific Compliance Analysis"
+description: "Compliance analysis prompt specific to the generic compliance evaluator."
+version: "1.0.0"
+category: "compliance" # Evaluator-specific, but still compliance
+variables:
+  - name: "context"
+    required: true
+  - name: "query_text"
+    required: true
+prompt_template: |
+  Generic Compliance Evaluator analysis of {{ query_text }} with context {{ context }}.
+response_config:
+  format: "json"
