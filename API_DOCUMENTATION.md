@@ -3,25 +3,17 @@
 ## Table of Contents
 - [General API Information](#general-api-information)
 - [RAG Endpoints](#rag-endpoints)
+  - [OPTIONS /rag/chatbot](#options-ragchatbot)
   - [POST /rag/chatbot](#post-ragchatbot)
   - [GET /rag/status/{request_id}](#get-ragstatusrequest_id)
   - [POST /rag/upload-pdf](#post-ragupload-pdf)
   - [GET /api/rag/models](#get-apiragmodels)
-- [Milvus Operations Endpoints](#milvus-operations-endpoints)
-  - [GET /milvus/documents/{doc_id}](#get-milvusdocumentsdoc_id)
-  - [DELETE /milvus/documents/{doc_id}](#delete-milvusdocumentsdoc_id)
-  - [GET /milvus/collections](#get-milvuscollections)
-  - [GET /milvus/collections/{collection_name}/stats](#get-milvuscollectionscollection_namestats)
-  - [GET /milvus/collections/{collection_name}/documents](#get-milvuscollectionscollection_namedocuments)
 - [Core API Endpoints](#core-api-endpoints)
   - [GET /api/evaluators](#get-apievaluators)
   - [GET /api/models](#get-apimodels)
   - [POST /api/prompts/load](#post-apipromptsload)
   - [POST /api/test](#post-apitest)
   - [GET /api/prompts/available](#get-apipromptsavailable)
-  - [GET /api/providers](#get-apiproviders)
-  - [GET /api/providers/{provider_type}/schema](#get-apiprovidersprovider_typeschema)
-  - [POST /api/model-configs/validate](#post-apimodel-configsvalidate)
   - [POST /api/test/batch](#post-apitestbatch)
   - [GET /api/health/milvus](#get-apihealthmilvus)
   - [GET /api/platform](#get-apiplatform)
@@ -42,6 +34,12 @@ The API is built with FastAPI.
 The API allows requests from `http://localhost:5173` and supports credentials, all common HTTP methods, and all headers.
 
 ## RAG Endpoints
+
+### OPTIONS /rag/chatbot
+Handles OPTIONS requests for CORS preflight for the RAG chatbot endpoint. This is typically used by browsers to verify CORS policy before sending a POST request.
+**Response Body:**
+- Empty response with appropriate CORS headers.
+
 
 ### POST /rag/chatbot
 Processes a compliance query using RAG and configurable models.
@@ -86,79 +84,6 @@ Get available RAG models with their configuration options.
     - `name` (str): User-friendly name of the model.
     - `configuration_options` (dict): JSON schema for the model's configuration.
 - `error` (str, optional): Error message if the request failed.
-
-## Milvus Operations Endpoints
-
-### GET /milvus/documents/{doc_id}
-Retrieve a single document from a specified Milvus collection by its ID.
-**Path Parameters:**
-- `doc_id` (int | str, required): The ID of the document.
-**Query Parameters:**
-- `collection_name` (str, optional, default: "ComplyAI_New"): The name of the Milvus collection.
-**Response Body (`MilvusDocumentResponse`):**
-- `id` (int | str): The ID of the document.
-- `page_content` (str): The main content of the document.
-- `metadata` (dict): A dictionary of metadata associated with the document.
-- `collection_name` (str): The name of the collection from which the document was retrieved.
-
-### DELETE /milvus/documents/{doc_id}
-Delete a single document from a specified Milvus collection by its ID.
-**Path Parameters:**
-- `doc_id` (int | str, required): The ID of the document to delete.
-**Query Parameters:**
-- `collection_name` (str, optional, default: "ComplyAI_New"): The name of the Milvus collection.
-**Response Body (`MilvusActionResponse`):**
-- `status` (str): "success" or "error".
-- `message` (str): A message indicating the result of the operation.
-- `doc_id` (int | str, optional): The ID of the document that was acted upon.
-
-### GET /milvus/collections
-List all available collections in Milvus.
-**Response Body (`List[str]`):**
-- A list of strings, where each string is the name of a Milvus collection.
-
-### GET /milvus/collections/{collection_name}/stats
-Get detailed statistics and schema information for a specific Milvus collection.
-**Path Parameters:**
-- `collection_name` (str, required): The name of the Milvus collection.
-**Response Body (`MilvusCollectionDetailsResponse`):**
-- `name` (str): The name of the collection.
-- `description` (str, optional): Description of the collection.
-- `num_entities` (int): Number of entities (documents) in the collection.
-- `primary_field` (str, optional): Name of the primary key field.
-- `aliases` (List[str]): List of aliases for the collection.
-- `auto_id` (bool): Whether the collection uses auto-generated IDs.
-- `consistency_level` (str): Consistency level of the collection.
-- `fields` (List[dict]): List of field schemas, each containing:
-    - `name` (str): Field name.
-    - `type` (str): Field data type.
-    - `is_primary` (bool): Whether it's a primary key.
-    - `description` (str): Field description.
-    - `params` (dict): Other parameters like dimension for vectors.
-- `indexes` (List[dict]): List of index details, each containing:
-    - `field_name` (str): Name of the indexed field.
-    - `index_name` (str): Name of the index.
-    - `index_params` (dict): Parameters of the index.
-- `is_empty` (bool): Whether the collection is empty.
-- `loaded_state` (str, optional): Load state of the collection (e.g., "Loaded", "NotLoaded").
-- `partitions` (List[str]): List of partition names in the collection.
-
-### GET /milvus/collections/{collection_name}/documents
-List documents in a specified Milvus collection with pagination.
-**Path Parameters:**
-- `collection_name` (str, required): The name of the Milvus collection.
-**Query Parameters:**
-- `limit` (int, optional, default: 20, min: 1, max: 100): Maximum number of documents to return.
-- `offset` (int, optional, default: 0, min: 0): Number of documents to skip for pagination.
-**Response Body (`PaginatedMilvusDocumentResponse`):**
-- `documents` (List[`MilvusDocumentInfo`]): List of document information objects. Each `MilvusDocumentInfo` contains:
-    - `id` (int | str): Document ID.
-    - `brief_info` (str, optional): A brief snippet or summary of the document content (e.g., first 100 characters).
-    - `collection_name` (str): The name of the collection.
-- `total_count` (int, optional): Total number of documents in the collection.
-- `limit` (int): The limit used for the query.
-- `offset` (int): The offset used for the query.
-- `has_more` (bool): Whether there are more documents available beyond the current list.
 
 ## Core API Endpoints
 
@@ -242,31 +167,6 @@ Get a list of available prompt files from the server's example directory.
     - `size` (int): Size of the file in bytes.
     - `modified` (str): ISO format timestamp of the last modification.
 - `error` (str, optional): Error message if retrieval failed.
-
-### GET /api/providers
-List available provider types (LLM interfaces).
-**Response Body (`List[ProviderInfo]`):**
-- List of `ProviderInfo` objects, each containing:
-    - `provider_type` (str): The ID of the provider (e.g., `openai_chat`).
-    - `name` (str): User-friendly name of the provider.
-
-### GET /api/providers/{provider_type}/schema
-Get the configuration schema for a specific provider type.
-**Path Parameters:**
-- `provider_type` (str, required): The ID of the provider.
-**Response Body (`ProviderSchema`):**
-- `provider_type` (str): The ID of the provider.
-- `schema_definition` (dict): JSON schema representing the configuration options for the provider.
-
-### POST /api/model-configs/validate
-Validate a given model configuration against a provider's schema.
-**Request Body (`ModelConfigValidateRequest`):**
-- `provider_type` (str, required): The ID of the provider.
-- `configuration` (dict, required): The model configuration to validate.
-**Response Body (`ModelConfigValidateResponse`):**
-- `is_valid` (bool): Whether the configuration is valid.
-- `errors` (List[str], optional): List of validation error messages if invalid.
-- `message` (str, optional): A summary message.
 
 ### POST /api/test/batch
 Run tests on multiple models with multiple prompts.
