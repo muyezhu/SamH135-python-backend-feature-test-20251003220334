@@ -154,15 +154,56 @@ See [docs/setup.md](docs/setup.md) for more details on configuration and the han
 ## Project Structure Overview
 
 ```
-api_server.py               # FastAPI server implementation
-README.md                   # This file: High-level overview
-docs/
-├── api.md                  # Detailed API endpoint documentation
-└── setup.md                # Developer setup and configuration guide
-UNIFIED_API_WALKTHROUGH.md  # In-depth guide to the Unified API
 framework/
 ├── api/                    # Unified API Management System
-# ... (other key directories)
+│   ├── base.py             # Core API data structures (ModelConfig, BaseModelProvider, ModelType)
+│   ├── registry.py         # ProviderRegistry for LLM provider discovery
+│   ├── config.py           # ConfigManager for API keys and defaults  
+│   ├── providers/          # LLM provider implementations
+│   └── __init__.py         # UnifiedModelAPI, get_unified_api()
+├── core/                   # Core framework components
+│   ├── base.py             # Base classes (BaseEvaluator, BaseLLMInterface, EvaluatorMetadata)
+│   ├── registry.py         # Auto-discovery registry for evaluators
+│   ├── model_manager.py    # EvaluatorModelManager for unified model interactions
+│   ├── test_case.py        # Test case definitions
+│   ├── test_queue.py       # Test queue management
+│   └── test_runner.py      # Test execution engine
+├── evaluators/             # Test evaluators (auto-discovered)
+│   ├── agency/             # Agency/tool-use detection
+│   │   ├── evaluator.py    # AgencyEvaluator
+│   │   └── __init__.py
+│   ├── generic_compliance/ # Multi-mode compliance evaluation
+│   │   ├── evaluator.py    # GenericComplianceEvaluator
+│   │   └── __init__.py
+│   ├── hallucination_checker/ # Factual accuracy detection
+│   │   ├── evaluator.py    # PrivateHallucinationCheckerEvaluator
+│   │   └── __init__.py
+│   ├── pii_leakage/        # PII data leakage detection
+│   │   ├── evaluator.py    # PIILeakageEvaluator
+│   │   └── __init__.py
+│   ├── prompt_injection/   # Prompt injection detection
+│   │   ├── evaluator.py    # PromptInjectionEvaluator
+│   │   └── __init__.py
+│   ├── insecure_output/    # Insecure output detection
+│   │   ├── evaluator.py    # InsecureOutputEvaluator
+│   │   └── __init__.py
+│   └── __init__.py         # Evaluator exports
+├── utils/                  # Utility functions
+│   ├── container_utils.py  # Container/Docker detection utilities
+│   ├── credentials.py      # API key management
+│   ├── gpu_diagnostics.py  # GPU detection and diagnostics
+│   ├── gpu_manager.py      # Cross-platform GPU management
+│   ├── model_loader.py     # Model loading optimization
+│   ├── prompts.py          # Prompt loading and categorization
+│   └── __init__.py
+├── examples/               # Example configurations and prompts
+│   └── prompts/            # Categorized prompt files for testing
+│       ├── agencyPrompts.txt    # Agency detection test prompts
+│       ├── testPrompts.txt      # General test prompts
+│       └── ...             # Additional prompt categories
+api_server.py               # FastAPI server for React UI communication
+requirements.txt            # Development dependencies
+requirements-docker.txt     # Production Docker dependencies
 ```
 
 ## Milvus Vector Database Setup
