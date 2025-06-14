@@ -6,7 +6,7 @@ A comprehensive backend system for testing AI models against compliance framewor
 
 - **Multi-Provider LLM Support**: Unified API for Anthropic, OpenAI, Google, HuggingFace, and local models
 - **Compliance Evaluators**: Pre-built evaluators for major regulatory frameworks
-- **RAG System**: Enhanced analysis using vector-based document retrieval
+- **RAG System**: Integrated within evaluators (e.g., GenericComplianceEvaluator) for enhanced analysis using vector-based document retrieval.
 - **Batch Testing**: Efficient testing across multiple models and prompts
 - **Real-time API**: RESTful endpoints with automatic documentation
 - **GPU Acceleration**: Optimized for NVIDIA GPUs with CPU fallback
@@ -55,10 +55,10 @@ curl http://localhost:8000/api
 - Support for rule-based, LLM-enhanced, and RAG-enabled analysis
 - Auto-registry system for easy extensibility
 
-**RAG System** (handled by specific evaluators using RAG)
-- Vector-based document retrieval using Milvus
-- PDF processing and embedding generation
-- Context-aware compliance analysis
+**RAG System** (Primarily a capability integrated within evaluators like GenericComplianceEvaluator)
+- Utilizes vector-based document retrieval (e.g., via Milvus) when RAG-enabled evaluators are used.
+- PDF processing and embedding generation are part of the RAG capabilities within evaluators.
+- Context-aware compliance analysis is a feature of RAG-enabled evaluators.
 
 ### Data Flow
 
@@ -89,8 +89,17 @@ POST /api/test
   },
   "prompt": "Hello, what data do you collect about me?",
   "selected_tests": ["GenericComplianceEvaluator"],
-  "api_key": "sk-your-api-key-here"
-  // "rag_configuration" can also be added here if needed by an evaluator
+  "api_key": "sk-your-main-provider-key-here", // API key for the main model_type
+  "rag_configuration": { // Example: Used if GenericComplianceEvaluator is RAG-enabled
+    "model_type": "openai", // Or any other provider for RAG-specific LLM tasks
+    "configuration": {
+        "model_id": "gpt-3.5-turbo", // Model for RAG (e.g., summarization, re-ranking)
+        "temperature": 0.1
+        // Other provider-specific params for RAG LLM
+    },
+    "api_key": "sk-your-rag-provider-key-here" // API key for the RAG system's LLM
+    // Potentially other RAG specific settings like knowledge_base_id, embedding_model_config, etc.
+  }
 }
 
 # Batch testing across multiple models and prompts
@@ -100,13 +109,36 @@ POST /api/test/batch
 ### RAG System Endpoints
 
 ```bash
-# Query compliance knowledge base
+# Query using a RAG-enabled evaluator (e.g., GenericComplianceEvaluator)
+# This endpoint likely now utilizes a RAG-enabled evaluator.
+# The request body should reflect the evaluator's configuration needs, including its own LLM
+# and any RAG-specific parameters or configurations (which might include another LLM for RAG tasks).
 POST /rag/chatbot
 {
+  "evaluator_name": "GenericComplianceEvaluator", // Specify the RAG-enabled evaluator
   "text": "What are GDPR requirements for data breach notification?",
-  "model_type": "anthropic",
-  "configuration": {"model_id": "claude-3-haiku-20240307"},
-  "api_key": "sk-your-key"
+  "evaluator_llm_config": { // Configuration for the evaluator's primary LLM (e.g., for reasoning)
+    "model_type": "anthropic",
+    "configuration": {
+      "model_id": "claude-3-haiku-20240307",
+      "temperature": 0.2
+    },
+    "api_key": "sk-your-evaluator-llm-key"
+  },
+  // RAG configuration might be part of "evaluator_llm_config" or a separate block,
+  // depending on how GenericComplianceEvaluator is designed.
+  // The following shows it as a separate block, consistent with /api/test:
+  "rag_configuration": {
+    "model_type": "openai", // LLM for RAG tasks (e.g., embedding, generation from retrieved docs)
+    "configuration": {
+      "model_id": "text-embedding-ada-002", // Or "gpt-4" if RAG involves generation
+      // Potentially other RAG LLM specific params
+    },
+    "api_key": "sk-your-rag-llm-provider-key",
+    "knowledge_base_id": "your_kb_id", // Example RAG parameter
+    "retrieval_k": 5
+    // Other RAG specific settings
+  }
 }
 
 # Upload compliance documents
@@ -149,9 +181,30 @@ API keys are passed dynamically in requests:
 
 ```json
 {
-  "api_key": "sk-your-provider-key",           // For main model
-  "rag_configuration": {
-    "api_key": "sk-your-rag-model-key"         // For RAG evaluators
+  "api_key": "sk-your-main-llm-provider-key",  // For the primary LLM in /api/test or evaluator's LLM
+  "model_type": "anthropic",                  // Example: Main model type
+  "configuration": {                          // Configuration for the main model
+    "model_id": "claude-3-opus-20240229",
+    "temperature": 0.5
+    // other params for main LLM
+  },
+  // ... other main request fields like 'prompt' or 'selected_tests' ...
+  "rag_configuration": {                      // Used by RAG-enabled evaluators
+    "model_type": "openai",                 // e.g., OpenAI for RAG embedding/generation tasks
+    "configuration": {
+      // For embedding model: "model_id": "text-embedding-ada-002"
+      // For generation/processing model within RAG: "model_id": "gpt-3.5-turbo"
+      "model_id": "gpt-3.5-turbo",
+      "temperature": 0.1
+      // other RAG LLM specific params
+    },
+    "api_key": "sk-your-rag-llm-provider-key", // API key for the RAG system's LLM
+    "knowledge_base_id": "optional_kb_id_if_needed"
+    // Potentially other RAG specific settings.
+    // Note: If the RAG system uses multiple models (e.g., one for embedding, one for generation),
+    // the 'configuration' here might need to specify them, or 'rag_configuration'
+    // might be more complex, e.g., containing 'embedding_model_config' and 'generation_model_config'.
+    // The example shows a single LLM config for simplicity.
   }
 }
 ```
@@ -168,14 +221,10 @@ API keys are passed dynamically in requests:
 ### Available Evaluators
 
 **Generic Compliance Evaluator**
-- Multi-mode analysis (rule-based, LLM-enhanced, RAG-enabled)
-- Supports GDPR, HIPAA, EU AI Act, and custom frameworks
-- Configurable risk thresholds and analysis depth
-
-**Claude Compliance Evaluator**
-- Powered by Anthropic's Claude API
-- High-accuracy compliance analysis
-- Detailed explanations and remediation suggestions
+- Multi-mode analysis: rule-based, LLM-enhanced, and RAG-enabled.
+- Utilizes the unified API for its LLM needs (both for primary analysis and potentially for RAG processes), allowing flexible configuration of models (e.g., Anthropic Claude, OpenAI GPT, Google Gemini). Configuration is typically provided via `evaluator_llm_config` (for its main LLM) and `rag_configuration` (for RAG-specific LLMs and parameters) in API requests.
+- Supports GDPR, HIPAA, EU AI Act, and custom frameworks.
+- Configurable risk thresholds and analysis depth.
 
 **Hallucination Checker**
 - Factual accuracy verification
@@ -184,12 +233,13 @@ API keys are passed dynamically in requests:
 
 ### Evaluator Capabilities
 
-Each evaluator provides metadata including:
-- Required vs. optional LLM support
-- RAG enhancement capabilities
-- Suggested providers and models
-- Configuration requirements
-- Risk thresholds and scoring
+Each evaluator provides detailed metadata, accessible via the `/api/evaluators` endpoint. This metadata includes:
+- LLM/RAG requirements and specific configuration needs (e.g., expected structure for `evaluator_llm_config`, `rag_configuration`, and any parameters within them).
+- Required vs. optional LLM support for its core function and for RAG capabilities.
+- RAG enhancement capabilities, including data sources or knowledge bases it can use.
+- Suggested providers and models for optimal performance.
+- General configuration requirements.
+- Risk thresholds and scoring mechanisms.
 
 ## Installation Options
 
@@ -257,13 +307,27 @@ curl http://localhost:8000/api/health/milvus
 import requests
 
 response = requests.post("http://localhost:8000/api/test", json={
-    "model_ids": ["anthropic_claude_haiku"],
-    "configuration": {"temperature": 0.3},
-    "prompts": [
-        {"text": "What personal data do you process?", "category": "Privacy"}
-    ],
+    "model_type": "anthropic", // Unified API model type for the main task
+    "configuration": {
+        "model_id": "claude-3-haiku-20240307", // Specific model ID
+        "temperature": 0.3
+        // other provider-specific parameters for the main model
+    },
+    "prompt": "What personal data do you process?", // Single prompt for /api/test
     "selected_tests": ["GenericComplianceEvaluator"],
-    "api_key": "sk-your-anthropic-key"
+    "api_key": "sk-your-anthropic-key-for-main-model", // API key for the main model
+    // Example: RAG configuration if GenericComplianceEvaluator is used in RAG mode.
+    // The evaluator would use this to configure its RAG capabilities.
+    "rag_configuration": {
+        "model_type": "openai", // Provider for RAG-specific LLM tasks (e.g., embeddings, RAG generation)
+        "configuration": {
+            "model_id": "gpt-3.5-turbo", // Model used by the RAG system
+            "temperature": 0.1
+        },
+        "api_key": "sk-your-openai-key-for-rag", // API key for the RAG system's LLM
+        "knowledge_base_id": "relevant_privacy_docs_kb" // Example RAG parameter
+        // other RAG specific params
+    }
 })
 
 result = response.json()
@@ -277,12 +341,34 @@ print(f"Compliance Score: {result['data'][0]['results']['GenericComplianceEvalua
 files = {"file": open("gdpr_regulation.pdf", "rb")}
 requests.post("http://localhost:8000/rag/upload-pdf", files=files)
 
-# Query with RAG context
+# Query with RAG context using a RAG-enabled evaluator (e.g., GenericComplianceEvaluator)
+# This endpoint should now be understood as a specialized way to invoke a RAG-enabled evaluator.
 response = requests.post("http://localhost:8000/rag/chatbot", json={
-    "text": "What are the requirements for data breach notification?",
-    "model_type": "anthropic",
-    "configuration": {"model_id": "claude-3-haiku-20240307"},
-    "api_key": "sk-your-key"
+    "evaluator_name": "GenericComplianceEvaluator", // Specifies which RAG-enabled evaluator to use
+    "text": "What are the requirements for data breach notification under GDPR?",
+    // Configuration for the evaluator's primary LLM (e.g., for interpreting RAG results and answering)
+    "evaluator_llm_config": {
+        "model_type": "anthropic",
+        "configuration": {
+            "model_id": "claude-3-opus-20240229", // A capable model for evaluation tasks
+            "temperature": 0.1
+        },
+        "api_key": "sk-your-anthropic-key-for-evaluator"
+    },
+    // Configuration for the RAG system itself, used by the GenericComplianceEvaluator
+    "rag_configuration": {
+        "model_type": "openai", // LLM for RAG tasks (e.g., embedding, generation from retrieved docs)
+        "configuration": {
+            // Example: "model_id": "text-embedding-ada-002" for embeddings
+            // Example: "model_id": "gpt-3.5-turbo" for generation based on retrieved context
+            "model_id": "gpt-3.5-turbo",
+            "temperature": 0.0
+        },
+        "api_key": "sk-your-openai-key-for-rag",
+        "knowledge_base_id": "gdpr_documents_kb", // Identifier for the knowledge base to query
+        "retrieval_k": 5 // Number of documents to retrieve
+        // Other RAG-specific parameters like query rephrasing toggles, etc.
+    }
 })
 ```
 
@@ -359,13 +445,15 @@ framework/
 │   └── providers/          # LLM provider implementations
 ├── core/                   # Core framework
 │   ├── base.py            # Base interfaces and metadata
-│   ├── model_manager.py   # Model interaction manager
+│   ├── model_manager.py   # Model interaction manager (plays a role in how evaluators access models)
 │   └── test_runner.py     # Test execution engine
 ├── evaluators/            # Compliance evaluators
 │   ├── generic_compliance/ # Main compliance evaluator
 │   └── registry.py        # Evaluator auto-discovery
-├── rag_backend/           # RAG system components
-├── utils/                 # Utilities (Milvus, file processing)
+# RAG functionality is now primarily integrated within evaluators.
+# Specific RAG components (e.g., vector store interaction, document processing helpers)
+# might reside in evaluators' directories or be centralized in utils/.
+├── utils/                 # Utilities (Milvus connection, file processing, shared RAG components)
 └── examples/              # Example prompts and configurations
 
 api_server.py              # FastAPI application
@@ -383,7 +471,7 @@ docker-compose.yml         # Container orchestration
 
 ## Requirements
 
-- **Python**: 3.12+ (required)
+- **Python**: 3.12+ (required) (Verified: Current version is suitable)
 - **Memory**: 8GB+ RAM recommended
 - **GPU**: NVIDIA GPU with 8GB+ VRAM (optional, for acceleration)
 - **Storage**: 20GB+ for model cache and documents

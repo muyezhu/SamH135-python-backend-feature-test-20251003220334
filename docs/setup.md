@@ -6,7 +6,7 @@ This guide provides comprehensive instructions for setting up, configuring, and 
 
 Ensure you have the following software installed:
 
-- **Python 3.12** (required - as specified in Dockerfile and requirements)
+- **Python 3.12+** (required - as specified in Dockerfile and requirements, ensure it's 3.12 or newer)
 - **pip** (Python package installer, usually included with Python)
 - **Git** (for cloning the repository)
 - **Docker** (optional but recommended for Milvus vector database)
@@ -97,46 +97,54 @@ The requirements.txt includes PyTorch with CUDA 12.1 support. For optimal perfor
 
 ### Environment Variables (.env file)
 
-The system uses a `.env` file for backend configuration. **API keys for LLM providers are NOT stored here** - they are passed in API requests.
+The system uses a `.env` file for backend configuration.
+**CRITICAL: API keys for LLM providers (e.g., Anthropic, OpenAI, Google) are NEVER stored in the `.env` file.** These keys must be passed dynamically in the body of API requests that require them. See `docs/api.md` for details on request payloads.
 
 ```bash
 # Copy example configuration
 cp .env.example .env
 ```
 
-**Required Variables:**
-```bash
-# Milvus Vector Database (Required for RAG features)
-MILVUS_HOST=localhost
-MILVUS_PORT=19530
+**Variables managed in the `.env` file:**
 
-# Optional: Hugging Face Token (for private models or rate limit avoidance)
-HF_TOKEN=your_huggingface_token_here
+**Required for RAG features (if used):**
+- `MILVUS_HOST=localhost` : Hostname for the Milvus vector database.
+- `MILVUS_PORT=19530` : Port for the Milvus vector database.
 
-# Optional: GPU Configuration
-CUDA_VISIBLE_DEVICES=0
-PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512
-```
+**Optional:**
+- `HF_TOKEN=your_huggingface_token_here` : Hugging Face user access token. This is primarily used for downloading gated models or private models from Hugging Face. It might also provide higher rate limits for certain Hugging Face services. It is generally **not** used for runtime authentication with Hugging Face Inference Endpoints (which would typically use a separate API key passed in the request payload, similar to other providers).
+- `CUDA_VISIBLE_DEVICES=0` : Specifies which GPU(s) are visible to the application (e.g., "0", "0,1").
+- `PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512` : Configuration for PyTorch's CUDA memory allocator, can help prevent fragmentation on GPUs. Adjust `512` as needed.
 
-**Variables NOT used in .env:**
-- `ANTHROPIC_API_KEY` - Pass in API requests
-- `OPENAI_API_KEY` - Pass in API requests  
-- `GOOGLE_API_KEY` - Pass in API requests
+**Strong Reminder: The following are NOT configured via `.env`:**
+- `ANTHROPIC_API_KEY`
+- `OPENAI_API_KEY`
+- `GOOGLE_API_KEY`
+- Any other LLM provider API keys.
+**These are always passed in the request payload for the relevant API endpoint.**
 
 ### API Key Management
 
 **Critical:** This system expects API keys to be provided by clients in API request payloads, not as environment variables.
 
-**Correct Usage:**
+**Correct Usage (Example):**
+API keys are passed in the JSON body of requests. For detailed structures, please refer to `docs/api.md`.
 ```bash
 curl -X POST http://localhost:8000/api/test \
   -H "Content-Type: application/json" \
   -d '{
-    "model_ids": ["anthropic_claude_haiku"],
-    "api_key": "sk-your-api-key-here",
-    "prompts": [{"text": "Hello", "category": "General"}],
-    "selected_tests": ["GenericComplianceEvaluator"]
+    "model_type": "anthropic",
+    "configuration": {
+      "model_id": "claude-3-haiku-20240307",
+      "temperature": 0.3
+    },
+    "prompt": "Hello, what data do you collect about me?",
+    "selected_tests": ["GenericComplianceEvaluator"],
+    "api_key": "sk-your-anthropic-key-here"
   }'
+# Note: The "api_key" is at the root of the JSON payload for the primary model.
+# If using RAG with an evaluator that needs its own LLM, that key would be in a "rag_configuration" block.
+# See docs/api.md for full payload examples.
 ```
 
 ## Milvus Vector Database Setup
@@ -159,43 +167,23 @@ docker run -d \
 curl http://localhost:9091/health
 ```
 
-### Option 2: Docker Compose
+### Option 2: Docker Compose (Integrated with Application)
 
-```yaml
-# docker-compose.milvus.yml
-version: '3.8'
-services:
-  milvus:
-    image: milvusdb/milvus:latest
-    ports:
-      - "19530:19530"
-      - "9091:9091"
-    volumes:
-      - milvus_data:/var/lib/milvus/data
-      - milvus_logs:/var/lib/milvus/logs
-    environment:
-      - MILVUS_CONFIG=/etc/milvus.yaml
-
-volumes:
-  milvus_data:
-  milvus_logs:
-```
+The main `docker-compose.yml` in the root of the project includes a service definition for Milvus. This is the recommended way to run Milvus alongside the application using Docker Compose.
 
 ```bash
-docker-compose -f docker-compose.milvus.yml up -d
+# Start all services defined in docker-compose.yml (including Milvus and the API server)
+docker-compose up -d --build
 ```
+Refer to the `docker-compose.yml` file for the specific service name and configuration for Milvus. Typically, the API server will be configured (e.g., via environment variables set in `docker-compose.yml` or defaults in code) to connect to Milvus using its service name on the Docker internal network (e.g., `milvus-standalone` or `milvus`).
 
-### Environment Configuration for Milvus
-
-Update your `.env` file:
+If you need to run Milvus separately or use a custom `docker-compose.milvus.yml`, ensure your `.env` file or application configuration correctly points to the Milvus instance's host and port. For example, if the API server is running locally (not in Docker) but Milvus is in Docker:
 ```bash
-# For local Milvus
+# .env configuration for local app connecting to Dockerized Milvus
 MILVUS_HOST=localhost
 MILVUS_PORT=19530
-
-# For Docker Compose with app
-MILVUS_HOST=host.docker.internal  # If app runs in Docker
 ```
+If both the app and Milvus are in Docker via the main `docker-compose.yml`, `MILVUS_HOST` might be set to the Milvus service name (e.g., `milvus-standalone`) within the Docker Compose environment for the app service.
 
 ## Running the System
 
@@ -281,19 +269,22 @@ curl http://localhost:8000/api/models
 
 ```bash
 # Test with actual API key (replace with your key)
+# This example uses the /api/test endpoint. Ensure the payload matches the TestRequest model.
 curl -X POST http://localhost:8000/api/test \
   -H "Content-Type: application/json" \
   -d '{
-    "model_type": "anthropic",
+    "model_type": "anthropic",  # Or your desired provider
     "configuration": {
-      "model_id": "claude-3-haiku-20240307",
-      "temperature": 0.3,
-      "max_tokens": 1000
+      "model_id": "claude-3-haiku-20240307", // Ensure this model_id is valid for the provider
+      "temperature": 0.2,
+      "max_tokens": 500
+      // Do NOT include api_key within this "configuration" block
     },
-    "prompt": "Hello, what data do you collect about me?",
-    "selected_tests": ["GenericComplianceEvaluator"],
-    "api_key": "sk-your-anthropic-key-here"
+    "prompt": "What are your data privacy policies?",
+    "selected_tests": ["GenericComplianceEvaluator"], // Choose valid evaluators
+    "api_key": "sk-your-actual-anthropic-api-key"  // Top-level API key for the primary model
   }'
+# Check docs/api.md for more detailed payload examples, including rag_configuration.
 ```
 
 ## Command Line Interface (CLI)
@@ -305,10 +296,11 @@ The framework includes a CLI for interactive testing:
 python -m framework.main
 
 # The CLI will prompt for:
-# - Model selection
+# - Model selection (provider and model ID)
 # - Prompt input
 # - Evaluator selection
-# - API key configuration
+# - API key configuration for the selected model
+# Note: The CLI is a basic tool for interactive testing. For most use cases, especially automated testing or integration, using the REST API is recommended.
 ```
 
 ## Development Workflow
@@ -347,14 +339,17 @@ AI-Compliance-Python-Backend/
 │   │   ├── config.py            # Configuration management
 │   │   └── providers/           # LLM provider implementations
 │   ├── core/                     # Core framework components
-│   │   ├── base.py              # Base interfaces
-│   │   ├── model_manager.py     # Model interaction manager
+│   │   ├── base.py              # Base interfaces (e.g., BaseEvaluator, EvaluatorMetadata, ModelConfig)
+│   │   ├── model_manager.py     # Manages interaction with models via the unified API
+│   │   ├── registry.py          # Handles auto-discovery of evaluators and model providers
 │   │   └── test_runner.py       # Test execution engine
 │   ├── evaluators/              # Compliance evaluators
-│   │   ├── generic_compliance/   # Generic compliance evaluator
-│   │   └── registry.py          # Evaluator registry
-│   ├── examples/                # Example prompts and configs
-│   └── utils/                   # Utility functions
+│   │   └── generic_compliance/   # Example: Generic compliance evaluator
+│   │   # (Evaluator auto-discovery is handled by framework.core.registry.py)
+│   ├── examples/                # Example prompts and configurations
+│   └── utils/                   # Utility functions (e.g., Milvus connection, file processing)
+# Note: RAG (Retrieval Augmented Generation) specific backend components are primarily integrated within relevant evaluators or utilities,
+# rather than a standalone top-level 'rag_backend/' directory.
 ├── docs/                        # Documentation
 ├── requirements.txt             # Python dependencies
 ├── .env.example                # Environment configuration template
@@ -410,9 +405,9 @@ python --version  # Should be 3.12+
 ```
 
 **5. API Key Issues**
-- Ensure API keys are passed in request body, not environment variables
-- Verify API key format matches provider requirements
-- Check provider-specific validation at `/api/providers/{provider}/validate`
+- Ensure API keys are passed in the request body as detailed in `docs/api.md`. They are **not** set in the `.env` file for LLM providers.
+- Verify the API key format matches the specific provider's requirements.
+- Use the `POST /api/model-config/test` endpoint to validate your API key and model configuration for a specific provider. This is the recommended way to check if a key is working correctly with the desired model.
 
 **6. Model Loading Errors**
 ```bash
