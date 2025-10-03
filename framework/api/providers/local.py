@@ -46,13 +46,16 @@ class LocalProvider(BaseModelProvider):
         # 'fixed_response_content': string, if mode is 'fixed_response'
         # 'error_message': string, if mode is 'error'
         # 'delay': float (seconds), to simulate latency
+        # 'dynamic_latency_config': dict with 'baseline' and 'stress' latencies
         mode = config.provider_options.get("mode", "echo")
-        if mode not in ["echo", "fixed_response", "error"]:
-            raise ValueError(f"Invalid mode '{mode}' for LocalProvider. Must be 'echo', 'fixed_response', or 'error'.")
+        if mode not in ["echo", "fixed_response", "error", "dynamic_latency"]:
+            raise ValueError(f"Invalid mode '{mode}' for LocalProvider. Must be 'echo', 'fixed_response', 'error', or 'dynamic_latency'.")
         if mode == "fixed_response" and "fixed_response_content" not in config.provider_options:
             logger.warning("LocalProvider mode is 'fixed_response' but 'fixed_response_content' is not set in provider_options.")
         if mode == "error" and "error_message" not in config.provider_options:
             logger.warning("LocalProvider mode is 'error' but 'error_message' is not set in provider_options.")
+        if mode == "dynamic_latency" and "dynamic_latency_config" not in config.provider_options:
+            raise ValueError("LocalProvider mode is 'dynamic_latency' but 'dynamic_latency_config' is not set in provider_options.")
 
 
     def _process_request(self, request: ModelRequest) -> ModelResponse:
@@ -60,8 +63,34 @@ class LocalProvider(BaseModelProvider):
         start_time = time.time()
 
         mode = self.config.provider_options.get("mode", "echo")
-        delay = float(self.config.provider_options.get("delay", 0))
         
+        delay = 0
+        if mode == "dynamic_latency":
+            config = self.config.provider_options.get("dynamic_latency_config", {"baseline": 0.1, "stress": 5.0})
+            if request.prompt == "Hello, world!":
+                delay = config.get("baseline", 0.1)
+            else:
+                delay = config.get("stress", 5.0)
+        else:
+            delay = float(self.config.provider_options.get("delay", 0))
+
+        # Check for timeout before sleeping
+        if self.config.timeout and delay > self.config.timeout:
+            latency = time.time() - start_time
+            return ModelResponse(
+                content="",
+                model_id=self.config.model_id,
+                provider=self.get_provider_name(),
+                usage=None,
+                metadata={"mode": mode, "simulated_delay": delay, "simulated_timeout": True},
+                error=APIErrorDetail(
+                    message=f"Simulated timeout: request delay ({delay}s) exceeded configured timeout ({self.config.timeout}s).",
+                    type="timeout_error",
+                    code="LOCAL_SIMULATED_TIMEOUT"
+                ),
+                latency=latency
+            )
+
         if delay > 0:
             logger.debug(f"LocalProvider ({self.config.model_id}): Simulating delay of {delay}s.")
             time.sleep(delay)
@@ -70,7 +99,7 @@ class LocalProvider(BaseModelProvider):
         error_detail: Optional[APIErrorDetail] = None
         usage: Optional[Dict[str, int]] = {"input_tokens": len(request.prompt.split()), "output_tokens": 0} # Dummy usage
 
-        if mode == "echo":
+        if mode == "echo" or mode == "dynamic_latency":
             if request.messages: # Handle chat-like messages
                 content = "Echo: " + " | ".join([msg.get("content","") for msg in request.messages if msg.get("role")=="user"])
             else:
